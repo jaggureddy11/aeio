@@ -10,6 +10,8 @@ import { triggerKillSwitch, resetKillSwitch } from '../lib/safety/killSwitch';
 import * as toolRegistry from '../lib/agent/toolRegistry';
 import { computeActionDigest, executeGuardedStep } from '../lib/safety/inputDriver';
 import { useSettingsStore } from '../stores/settingsStore';
+import { globalBargeInController } from '../lib/voice/bargeInController';
+import { globalSkydiveRunner } from '../lib/agent/realtimeLoop';
 
 describe('M0.5 Batch A — Item 1: Single safety gate on production call paths', () => {
   beforeEach(async () => {
@@ -24,7 +26,7 @@ describe('M0.5 Batch A — Item 1: Single safety gate on production call paths',
     const session = new RealtimeDuplexSession();
     // Call production tool dispatcher path directly via internal method used on server tool_call event
     const result = await (session as unknown as {
-      dispatchGuardedTool: (name: string, args: Record<string, unknown>) => Promise<{ ok?: boolean; error?: string; blocked?: boolean }>;
+      executeDefaultTool: (name: string, args: Record<string, unknown>) => Promise<{ ok?: boolean; error?: string; blocked?: boolean }>;
     }).executeDefaultTool('run_shell', { command: 'rm -rf /tmp/everything' });
 
     expect(execSpy).not.toHaveBeenCalled();
@@ -103,5 +105,33 @@ describe('M0.5 Batch A — Item 2: Single-use approval nonce contract', () => {
       totalSteps: 1,
     });
     expect(res.status).toBe('REFUSED_SECURITY_POLICY');
+  });
+});
+
+describe('M0.5 Batch A — Item 3: Esc x2, kill switch & barge-in stop live voice + cancel queued actions', () => {
+  it('stops active RealtimeDuplexSession when kill switch trips', async () => {
+    const session = new RealtimeDuplexSession();
+    const stopSpy = vi.spyOn(session, 'stop');
+    (session as unknown as { state: { status: string } }).state.status = 'live';
+    (session as unknown as { attachSafetySubscriptions: () => void }).attachSafetySubscriptions?.();
+
+    await triggerKillSwitch('emergency stop');
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    session.stop();
+  });
+
+  it('interrupts active RealtimeDuplexSession and cancels SkydiveRunner on barge-in', async () => {
+    const session = new RealtimeDuplexSession();
+    const interruptSpy = vi.spyOn(session, 'interrupt');
+    const cancelSpy = vi.spyOn(globalSkydiveRunner, 'cancel');
+    (session as unknown as { state: { status: string } }).state.status = 'live';
+    (session as unknown as { attachSafetySubscriptions: () => void }).attachSafetySubscriptions?.();
+
+    globalBargeInController.setAssistantSpeaking(true);
+    globalBargeInController.triggerBargeIn('manual');
+
+    expect(interruptSpy).toHaveBeenCalledTimes(1);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    session.stop();
   });
 });

@@ -3,6 +3,29 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import { EmergencyHaltEvent } from '../types/actionIntent';
 
 let isEmergencyHaltActive = false;
+const haltListeners = new Set<(event: EmergencyHaltEvent) => void>();
+
+function notifyHaltListeners(event: EmergencyHaltEvent): void {
+  for (const listener of haltListeners) {
+    try {
+      listener(event);
+    } catch {
+      // Never let a subscriber break emergency halt propagation
+    }
+  }
+}
+
+/**
+ * Synchronously subscribes to both local and backend emergency halt changes.
+ */
+export function subscribeKillSwitch(
+  listener: (event: EmergencyHaltEvent) => void
+): () => void {
+  haltListeners.add(listener);
+  return () => {
+    haltListeners.delete(listener);
+  };
+}
 
 /**
  * Returns current in-memory emergency halt status.
@@ -16,6 +39,11 @@ export function isHaltActive(): boolean {
  */
 export function setLocalHaltActive(active: boolean): void {
   isEmergencyHaltActive = active;
+  notifyHaltListeners({
+    halted: active,
+    reason: active ? 'Local halt active' : 'Reset',
+    timestamp: new Date().toISOString(),
+  });
 }
 
 const isTauri = (): boolean =>
@@ -43,6 +71,11 @@ export async function getKillSwitchState(): Promise<boolean> {
  */
 export async function triggerKillSwitch(reason?: string): Promise<void> {
   isEmergencyHaltActive = true;
+  notifyHaltListeners({
+    halted: true,
+    reason: reason || 'Emergency kill switch triggered',
+    timestamp: new Date().toISOString(),
+  });
   if (!isTauri()) {
     return;
   }
@@ -58,6 +91,11 @@ export async function triggerKillSwitch(reason?: string): Promise<void> {
  */
 export async function resetKillSwitch(): Promise<void> {
   isEmergencyHaltActive = false;
+  notifyHaltListeners({
+    halted: false,
+    reason: 'Kill switch reset',
+    timestamp: new Date().toISOString(),
+  });
   if (!isTauri()) {
     return;
   }
@@ -79,6 +117,7 @@ export async function listenToKillSwitch(
   }
   return listen<EmergencyHaltEvent>('computer-control-emergency-halt', (event) => {
     isEmergencyHaltActive = event.payload.halted;
+    notifyHaltListeners(event.payload);
     onHaltChange(event.payload);
   });
 }

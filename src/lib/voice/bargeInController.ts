@@ -259,7 +259,7 @@ export class BargeInController {
 
     safeInvoke(() => this.hooks.onCancelTts?.());
     safeInvoke(() => this.hooks.onInterruptRealtime?.());
-    if (this.taskActive || meta?.text) {
+    if (this.taskActive || meta?.text || reason === 'manual') {
       safeInvoke(() =>
         this.hooks.onSteerActiveTask?.({
           reason,

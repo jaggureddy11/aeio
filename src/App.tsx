@@ -22,6 +22,7 @@ import { globalSkydiveSession, SkydiveSessionState } from './lib/safety/skydiveS
 import { globalSkydiveRunner } from './lib/agent/realtimeLoop';
 import { globalAnnotationStore } from './lib/safety/annotations';
 import { triggerKillSwitch } from './lib/safety/killSwitch';
+import { globalRealtimeDuplexSession } from './lib/voice/realtimeSession';
 import './App.css';
 
 export const App: React.FC = () => {
@@ -295,9 +296,15 @@ export const App: React.FC = () => {
       if (e.key === 'Escape') {
         const now = Date.now();
         const sessionMode = globalSkydiveSession.getState().mode;
-        // Skydive spec: pressing Escape twice within 1s immediately halts active automation
-        if (now - lastEscapeAt <= 1000 && (sessionMode === 'running' || sessionMode === 'paused')) {
+        const duplexStatus = globalRealtimeDuplexSession.getState().status;
+        const duplexActive = duplexStatus === 'live' || duplexStatus === 'connecting';
+        // Skydive spec: pressing Escape twice within 1s immediately halts active automation & live voice
+        if (
+          now - lastEscapeAt <= 1000 &&
+          (sessionMode === 'running' || sessionMode === 'paused' || duplexActive)
+        ) {
           e.preventDefault();
+          globalRealtimeDuplexSession.stop();
           globalSkydiveRunner.cancel();
           globalSkydiveSession.halt('Escape pressed twice');
           globalAnnotationStore.clear();
@@ -311,8 +318,8 @@ export const App: React.FC = () => {
           setShowOnboarding(false);
           return;
         }
-        // Avoid accidentally clearing/hiding while user is typing in an active Skydive session
-        if (sessionMode !== 'running' && sessionMode !== 'paused') {
+        // Avoid accidentally clearing/hiding while user is typing in an active Skydive/voice session
+        if (sessionMode !== 'running' && sessionMode !== 'paused' && !duplexActive) {
           hideWindow();
         }
       }

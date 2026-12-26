@@ -20,9 +20,10 @@ import { globalSkillStore } from '../agent/skillStore';
 import { executeAgentTool } from '../agent/toolRegistry';
 import { globalBargeInController } from './bargeInController';
 import { evaluateTwoTierSafety } from '../safety/twoTierSafety';
-import { isHaltActive } from '../safety/killSwitch';
+import { isHaltActive, subscribeKillSwitch } from '../safety/killSwitch';
 import { globalSkydiveSession } from '../safety/skydiveSession';
 import { globalPrivacyRetention } from '../safety/privacyRetention';
+import { globalSkydiveRunner } from '../agent/realtimeLoop';
 
 export type RealtimeSessionStatus = 'idle' | 'connecting' | 'live' | 'error' | 'closed';
 
@@ -294,6 +295,8 @@ export class RealtimeDuplexSession {
   private listeners: Set<RealtimeSessionListener> = new Set();
   private client: RealtimeClient | null = null;
   private unsubscribeClient: (() => void) | null = null;
+  private unsubscribeKillSwitch: (() => void) | null = null;
+  private unsubscribeSession: (() => void) | null = null;
   private startOptions: RealtimeSessionStartOptions = {};
 
   private micStream: MediaStream | null = null;
@@ -403,13 +406,54 @@ export class RealtimeDuplexSession {
       provider,
       error: null,
     });
+    this.attachSafetySubscriptions();
 
     await this.startMicrophoneStream(inputSampleRate);
     return true;
   }
 
+  private attachSafetySubscriptions(): void {
+    this.detachSafetySubscriptions();
+    this.unsubscribeKillSwitch = subscribeKillSwitch((event) => {
+      if (event.halted) {
+        globalSkydiveRunner.cancel();
+        this.stop();
+      }
+    });
+    this.unsubscribeSession = globalSkydiveSession.subscribe((sessionState) => {
+      if (sessionState.mode === 'halted') {
+        globalSkydiveRunner.cancel();
+        this.stop();
+      } else if (sessionState.mode === 'paused') {
+        this.interrupt();
+      }
+    });
+    globalBargeInController.registerHooks({
+      onInterruptRealtime: () => {
+        if (this.state.status === 'live' || this.state.status === 'connecting') {
+          this.interrupt();
+        }
+      },
+      onSteerActiveTask: () => {
+        globalSkydiveRunner.cancel();
+      },
+    });
+  }
+
+  private detachSafetySubscriptions(): void {
+    if (this.unsubscribeKillSwitch) {
+      this.unsubscribeKillSwitch();
+      this.unsubscribeKillSwitch = null;
+    }
+    if (this.unsubscribeSession) {
+      this.unsubscribeSession();
+      this.unsubscribeSession = null;
+    }
+  }
+
   public stop(): void {
     this.isStopping = true;
+    this.detachSafetySubscriptions();
     this.cleanupResources();
     this.activeAssistantTurnId = null;
     this.assistantTurnBuffer = '';
