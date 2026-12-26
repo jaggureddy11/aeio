@@ -44,6 +44,7 @@ import {
   getActiveWindowContext,
   getHardwareTelemetry,
   getGlobalShortcuts,
+  issueActionApproval,
 } from '../lib/ipc';
 import { inspectActiveScreen } from '../lib/vision/screenInspector';
 import { evaluateMath, solveEquation, solveSystem } from '../lib/agent/tools/mathTool';
@@ -65,7 +66,7 @@ import { isHardBlocked } from '../lib/safety/allowlist';
 import { requireActionApproval } from '../lib/safety/approvalGate';
 import { showControlOverlay, hideControlOverlay } from '../lib/safety/overlay';
 import { executeActionWithVisualAudit } from '../lib/safety/auditLog';
-import { ComputerAction, SimulatedActionRequest } from '../lib/safety/inputDriver';
+import { ComputerAction, SimulatedActionRequest, computeActionDigest } from '../lib/safety/inputDriver';
 import { ActionIntent } from '../lib/types/actionIntent';
 import { resolveGroundingTarget } from '../lib/safety/groundingClient';
 import { searchSearxng } from '../lib/agent/tools/searxngSearch';
@@ -992,7 +993,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
               action,
               stepNumber: 1,
               totalSteps: 1,
-              operatorApproved: true,
+              operatorApproved: false,
+              approvalNonce: await issueActionApproval(
+                await computeActionDigest({ intent, stepNumber: 1 })
+              ),
             };
 
             const receipt = await executeActionWithVisualAudit(
@@ -1537,7 +1541,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 action,
                 stepNumber: i + 1,
                 totalSteps: steps.length,
-                operatorApproved: true,
+                operatorApproved: false,
+                approvalNonce: await issueActionApproval(
+                  await computeActionDigest({ intent, stepNumber: i + 1 })
+                ),
               };
 
               // Visual audit execution (Pillar 7)

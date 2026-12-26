@@ -1,5 +1,6 @@
 import { ActionIntent } from '../types/actionIntent';
 import { requireActionApproval } from './approvalGate';
+import { issueActionApproval } from '../ipc';
 const isTauri = (): boolean => {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 };
@@ -17,7 +18,23 @@ export interface SimulatedActionRequest {
   action: ComputerAction;
   stepNumber: number;
   totalSteps: number;
+  /** @deprecated Rust now rejects legacy boolean-only approvals for Medium/High risk actions; use approvalNonce. */
   operatorApproved: boolean;
+  approvalNonce?: string;
+}
+
+/**
+ * Computes the exact SHA-256 hex digest matching Rust `input_driver::compute_action_digest`.
+ */
+export async function computeActionDigest(
+  request: Pick<SimulatedActionRequest, 'intent' | 'stepNumber'>
+): Promise<string> {
+  const payload = `${request.intent.targetAppBundleId.trim().toLowerCase()}|${request.intent.naturalLanguageIntent}|${request.intent.intendedStateChange}|${request.stepNumber}`;
+  const bytes = new TextEncoder().encode(payload);
+  const digestBuffer = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digestBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 export interface ActionResult {
@@ -111,8 +128,12 @@ export async function executeGuardedStep(
     };
   }
 
+  const digest = await computeActionDigest(request);
+  const approvalNonce = await issueActionApproval(digest);
+
   return await executeComputerAction({
     ...request,
-    operatorApproved: true,
+    operatorApproved: false,
+    approvalNonce,
   });
 }

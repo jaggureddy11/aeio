@@ -293,21 +293,19 @@ pub fn validate_action_policy(
         ));
     }
 
-    // Check 6: Risk Classification & Human Approval Gate
+    // Check 6: Risk Classification & Single-Use Nonce Approval Gate (fail closed)
     let risk = classify_action_risk(&request.intent);
     if risk != RiskLevel::Low {
-        if let Some(ref nonce) = request.approval_nonce {
-            let digest = compute_action_digest(request);
-            if !crate::session::consume_action_approval(nonce, &digest) {
-                return Err("Invalid, expired, or already-used approval nonce.".to_string());
-            }
-        } else if !request.operator_approved {
-            // Legacy fallback: callers should prefer single-use `approval_nonce` issued by `issue_action_approval`.
-            return Err(format!(
-                "Action refused: Proposed action is classified as {:?} Risk ('{}') and requires upfront human operator approval.",
+        let nonce = request.approval_nonce.as_deref().ok_or_else(|| {
+            format!(
+                "Action refused: Proposed action is classified as {:?} Risk ('{}') and requires a single-use approval_nonce (legacy operator_approved boolean is rejected).",
                 risk,
                 request.intent.natural_language_intent
-            ));
+            )
+        })?;
+        let digest = compute_action_digest(request);
+        if !crate::session::consume_action_approval(nonce, &digest) {
+            return Err("Invalid, expired, or already-used approval nonce.".to_string());
         }
     }
 
@@ -624,7 +622,8 @@ mod tests {
 
         let result = validate_action_policy(&req);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("requires upfront human operator approval"));
+        let err = result.unwrap_err();
+        assert!(err.contains("requires a single-use approval_nonce"), "unexpected error: {}", err);
 
         reset_config_for_tests();
         reset_kill_switch();
@@ -699,6 +698,41 @@ mod tests {
         }));
         assert!(unwind.is_err());
         assert_eq!(sink.released, vec![Key::Shift, Key::Meta]);
+    }
+
+    #[test]
+    fn test_high_risk_requires_nonce_even_if_operator_approved_true() {
+        let _lock = crate::safety::SAFETY_TEST_LOCK.lock().unwrap();
+        reset_kill_switch();
+        reset_config_for_tests();
+        set_master_toggle(true);
+        add_bundle_to_allowlist("com.apple.textedit").unwrap();
+
+        let req = SimulatedActionRequest {
+            intent: ActionIntent {
+                natural_language_intent: "Delete draft document".to_string(),
+                target_app_bundle_id: "com.apple.textedit".to_string(),
+                target_element_description: "delete button".to_string(),
+                intended_state_change: IntendedStateChange::FileOperation,
+            },
+            action: ComputerAction::Click {
+                x: 200,
+                y: 200,
+                button: "left".to_string(),
+                double: false,
+            },
+            step_number: 1,
+            total_steps: 1,
+            operator_approved: true,
+            approval_nonce: None,
+        };
+
+        let result = validate_action_policy(&req);
+        reset_config_for_tests();
+        assert!(
+            result.is_err(),
+            "High-risk action must be rejected when approval_nonce is missing even if operator_approved is true"
+        );
     }
 
     #[test]

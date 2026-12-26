@@ -23,7 +23,8 @@ describe('Phase 6: Full Visual Audit Trail & Immutable Receipts', () => {
       action: { actionType: 'click', x: 214, y: 164 },
       stepNumber: 1,
       totalSteps: 1,
-      operatorApproved: true,
+      operatorApproved: false,
+      approvalNonce: 'test-nonce-1',
     };
 
     const receipt = await executeActionWithVisualAudit(
@@ -84,7 +85,8 @@ describe('Phase 6: Full Visual Audit Trail & Immutable Receipts', () => {
       action: { actionType: 'click', x: 50, y: 10 },
       stepNumber: 1,
       totalSteps: 2,
-      operatorApproved: true,
+      operatorApproved: false,
+      approvalNonce: 'test-nonce-1',
     };
 
     const request2: SimulatedActionRequest = {
@@ -97,7 +99,8 @@ describe('Phase 6: Full Visual Audit Trail & Immutable Receipts', () => {
       action: { actionType: 'click', x: 50, y: 80 },
       stepNumber: 2,
       totalSteps: 2,
-      operatorApproved: true,
+      operatorApproved: false,
+      approvalNonce: 'test-nonce-1',
     };
 
     const r1 = await executeActionWithVisualAudit(request1, 'session-abc');

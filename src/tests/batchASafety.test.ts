@@ -8,6 +8,8 @@ import { globalUndoStack } from '../lib/safety/undoStack';
 import { globalSkydiveSession } from '../lib/safety/skydiveSession';
 import { triggerKillSwitch, resetKillSwitch } from '../lib/safety/killSwitch';
 import * as toolRegistry from '../lib/agent/toolRegistry';
+import { computeActionDigest, executeGuardedStep } from '../lib/safety/inputDriver';
+import { useSettingsStore } from '../stores/settingsStore';
 
 describe('M0.5 Batch A — Item 1: Single safety gate on production call paths', () => {
   beforeEach(async () => {
@@ -60,5 +62,46 @@ describe('M0.5 Batch A — Item 1: Single safety gate on production call paths',
     expect(inverse).not.toHaveBeenCalled();
     expect(res.undone).toBe(false);
     expect(res.message).toMatch(/halt|kill switch|paused/i);
+  });
+});
+
+describe('M0.5 Batch A — Item 2: Single-use approval nonce contract', () => {
+  it('computes deterministic SHA-256 hex action digest matching Rust format', async () => {
+    const digest1 = await computeActionDigest({
+      intent: {
+        naturalLanguageIntent: 'Delete draft',
+        targetAppBundleId: '  com.apple.TextEdit  ',
+        targetElementDescription: 'delete button',
+        intendedStateChange: 'FileOperation',
+      },
+      stepNumber: 1,
+    });
+    const digest2 = await computeActionDigest({
+      intent: {
+        naturalLanguageIntent: 'Delete draft',
+        targetAppBundleId: 'com.apple.textedit',
+        targetElementDescription: 'delete button',
+        intendedStateChange: 'FileOperation',
+      },
+      stepNumber: 1,
+    });
+    expect(digest1).toMatch(/^[a-f0-9]{64}$/);
+    expect(digest1).toBe(digest2);
+  });
+
+  it('refuses executeGuardedStep cleanly when operator rejects approval', async () => {
+    useSettingsStore.getState().setComputerControlEnabled(false);
+    const res = await executeGuardedStep({
+      intent: {
+        naturalLanguageIntent: 'Delete draft',
+        targetAppBundleId: 'com.apple.textedit',
+        targetElementDescription: 'delete button',
+        intendedStateChange: 'FileOperation',
+      },
+      action: { actionType: 'click', x: 100, y: 100, button: 'left', double: false },
+      stepNumber: 1,
+      totalSteps: 1,
+    });
+    expect(res.status).toBe('REFUSED_SECURITY_POLICY');
   });
 });

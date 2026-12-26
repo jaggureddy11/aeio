@@ -240,7 +240,7 @@ pub fn execute_action_with_visual_audit(
         allowlisted: config.allowlist.contains(&bundle),
         blacklisted: is_hard_blocked(&bundle),
         approval_required: risk != RiskLevel::Low,
-        user_approval_timestamp: if request.operator_approved {
+        user_approval_timestamp: if request.approval_nonce.is_some() {
             Some(Utc::now().to_rfc3339())
         } else {
             None

@@ -103,8 +103,8 @@ export async function executeActionWithVisualAudit(
     safety_verdict: {
       allowlisted: true,
       blacklisted: false,
-      approval_required: !request.operatorApproved,
-      user_approval_timestamp: request.operatorApproved ? timestamp : undefined,
+      approval_required: !request.approvalNonce,
+      user_approval_timestamp: request.approvalNonce ? timestamp : undefined,
     },
     execution: {
       duration_ms: 120,
