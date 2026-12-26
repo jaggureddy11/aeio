@@ -450,6 +450,19 @@ export async function orchestrateChat(
 
       const content = await candidate.provider.chat(outboundMessages, mergedOptions);
 
+      // Record conservative real-usage spend for cloud providers so positive caps trip accurately.
+      if (!candidate.isLocal) {
+        const inputChars =
+          outboundSystemPrompt.length +
+          outboundMessages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
+        const outputChars = content?.length || 0;
+        const estInputTokens = Math.max(1, Math.ceil(inputChars / 4));
+        const estOutputTokens = Math.max(1, Math.ceil(outputChars / 4));
+        // Conservative blended rate ($3 / 1M input, $15 / 1M output — Claude/GPT-class upper bound).
+        const estUsd = (estInputTokens * 3 + estOutputTokens * 15) / 1_000_000;
+        globalCostGuard.recordSpend(estUsd);
+      }
+
       // Return result with orchestrator metadata
       return {
         content,

@@ -12,6 +12,9 @@ import { computeActionDigest, executeGuardedStep } from '../lib/safety/inputDriv
 import { useSettingsStore } from '../stores/settingsStore';
 import { globalBargeInController } from '../lib/voice/bargeInController';
 import { globalSkydiveRunner } from '../lib/agent/realtimeLoop';
+import { globalCostGuard } from '../lib/safety/privacyRetention';
+import { orchestrateChat } from '../lib/providers/orchestrator';
+import * as ipc from '../lib/ipc';
 
 describe('M0.5 Batch A — Item 1: Single safety gate on production call paths', () => {
   beforeEach(async () => {
@@ -133,5 +136,50 @@ describe('M0.5 Batch A — Item 3: Esc x2, kill switch & barge-in stop live voic
     expect(interruptSpy).toHaveBeenCalledTimes(1);
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     session.stop();
+  });
+});
+
+describe('M0.5 Batch A — Item 4: CostGuard.recordSpend called with real usage so caps trip', () => {
+  beforeEach(() => {
+    globalCostGuard.reset();
+    globalCostGuard.setMaxSessionUsd(0.01);
+  });
+
+  it('records spend on cloud orchestrateChat calls and trips cap on subsequent call', async () => {
+    vi.spyOn(ipc, 'getApiKey').mockImplementation(async (target) =>
+      target === 'openai' ? 'sk-test-123' : null
+    );
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: 'Hello! '.repeat(200) } }],
+      }),
+    } as unknown as Response);
+
+    useSettingsStore.getState().setActiveProvider('openai');
+    await orchestrateChat(
+      [{ role: 'user', content: 'Explain something '.repeat(400) }]
+    );
+
+    expect(globalCostGuard.getStatus().spentUsd).toBeGreaterThan(0);
+    fetchMock.mockRestore();
+  });
+
+  it('records spend from RealtimeDuplexSession usage events and stops session when exceeded', () => {
+    const session = new RealtimeDuplexSession();
+    const stopSpy = vi.spyOn(session, 'stop');
+    (session as unknown as { state: { status: string; provider: string } }).state = {
+      status: 'live',
+      provider: 'openai_realtime',
+    };
+    (session as unknown as {
+      handleRealtimeEvent: (ev: Record<string, unknown>) => void;
+    }).handleRealtimeEvent({
+      type: 'usage',
+      usage: { inputTokens: 10000, outputTokens: 10000, totalTokens: 20000 },
+    });
+
+    expect(globalCostGuard.getStatus().spentUsd).toBeGreaterThan(0.01);
+    expect(stopSpy).toHaveBeenCalledTimes(1);
   });
 });

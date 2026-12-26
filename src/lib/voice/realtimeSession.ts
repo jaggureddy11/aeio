@@ -22,7 +22,7 @@ import { globalBargeInController } from './bargeInController';
 import { evaluateTwoTierSafety } from '../safety/twoTierSafety';
 import { isHaltActive, subscribeKillSwitch } from '../safety/killSwitch';
 import { globalSkydiveSession } from '../safety/skydiveSession';
-import { globalPrivacyRetention } from '../safety/privacyRetention';
+import { globalPrivacyRetention, globalCostGuard } from '../safety/privacyRetention';
 import { globalSkydiveRunner } from '../agent/realtimeLoop';
 
 export type RealtimeSessionStatus = 'idle' | 'connecting' | 'live' | 'error' | 'closed';
@@ -775,8 +775,34 @@ export class RealtimeDuplexSession {
         break;
       }
 
-      case 'usage':
+      case 'usage': {
+        const u = event.usage;
+        if (u) {
+          const inputTokens = typeof u.inputTokens === 'number' && u.inputTokens >= 0 ? u.inputTokens : 0;
+          const outputTokens = typeof u.outputTokens === 'number' && u.outputTokens >= 0 ? u.outputTokens : 0;
+          const fallbackTotal = typeof u.totalTokens === 'number' && u.totalTokens >= 0 ? u.totalTokens : 0;
+          const estUsd =
+            inputTokens > 0 || outputTokens > 0
+              ? (inputTokens * 5 + outputTokens * 20) / 1_000_000
+              : (fallbackTotal * 12.5) / 1_000_000;
+          if (estUsd > 0) {
+            const status = globalCostGuard.recordSpend(estUsd);
+            if (status.state === 'exceeded' || status.state === 'local_only_blocked') {
+              globalPrivacyRetention.recordSafetyFlag({
+                severity: 'blocked',
+                category: 'allowance',
+                actionSummary: 'Live Duplex stopped by CostGuard spend cap',
+                reason: status.message || `Session spend exceeded $${status.maxSessionUsd.toFixed(2)}.`,
+              });
+              this.setState({
+                error: status.message || `Cloud spend cap reached ($${status.maxSessionUsd.toFixed(2)}).`,
+              });
+              this.stop();
+            }
+          }
+        }
         break;
+      }
     }
   }
 
