@@ -162,6 +162,98 @@ fn parse_mouse_button(btn: &str) -> Button {
     }
 }
 
+/// Single unified fail-closed OS action gate enforced in Rust so the frontend
+/// cannot bypass kill-switch, session pause/halt, master switch, hard blocklist,
+/// or allowlist checks when invoking OS automation tools directly.
+///
+/// - `target_hint`: explicit app name/bundle (for `open_app` / `focus_app`).
+///   When `None` (in-app input: `inject_text`, `simulate_key_press`, `simulate_scroll`,
+///   `capture_selected_text`), resolves the real frontmost app bundle ID in non-test builds.
+pub fn enforce_os_action_gate(
+    action_label: &str,
+    target_hint: Option<&str>,
+) -> Result<(), String> {
+    if is_halt_triggered() {
+        return Err(format!(
+            "Action '{}' refused: Emergency Kill Switch is currently tripped.",
+            action_label
+        ));
+    }
+
+    crate::session::ensure_session_can_act()?;
+
+    let config = get_config();
+    if !config.enabled {
+        return Err(format!(
+            "Action '{}' refused: Computer Control master switch is disabled in Settings.",
+            action_label
+        ));
+    }
+
+    if let Some(hint) = target_hint {
+        let normalized = hint.trim().to_lowercase();
+        if normalized.is_empty() {
+            return Err(format!("Action '{}' refused: target application is empty.", action_label));
+        }
+        if is_hard_blocked(&normalized) {
+            return Err(format!(
+                "Action '{}' refused by security policy: '{}' is in the absolute system blocklist.",
+                action_label, normalized
+            ));
+        }
+        // In non-test runs, also require explicit allowlist membership for app focus/launch
+        // unless it is an http/https URL (checked separately by caller).
+        #[cfg(not(test))]
+        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+            if !config.allowlist.contains(&normalized) {
+                // Also allow if allowlist contains a bundle suffix matching the app name (e.g. com.apple.textedit for "TextEdit")
+                let name_matches = config
+                    .allowlist
+                    .iter()
+                    .any(|entry| entry == &normalized || entry.ends_with(&format!(".{}", normalized)));
+                if !name_matches {
+                    return Err(format!(
+                        "Action '{}' refused by security policy: '{}' is not in the user allowlist.",
+                        action_label, normalized
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(test))]
+    {
+        let ctx = crate::tools::os_automation::get_active_window_context()
+            .map_err(|e| format!("Action '{}' refused (fail closed): could not resolve active window: {}", action_label, e))?;
+        let bundle = ctx
+            .bundle_id
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        if bundle.is_empty() {
+            return Err(format!(
+                "Action '{}' refused (fail closed): active application bundle ID is unknown.",
+                action_label
+            ));
+        }
+        if is_hard_blocked(&bundle) {
+            return Err(format!(
+                "Action '{}' refused by security policy: active app '{}' is hard-blocked.",
+                action_label, bundle
+            ));
+        }
+        if !config.allowlist.contains(&bundle) {
+            return Err(format!(
+                "Action '{}' refused by security policy: active app '{}' is not in the user allowlist.",
+                action_label, bundle
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Validates policy requirements before executing any input.
 pub fn validate_action_policy(
     request: &SimulatedActionRequest,

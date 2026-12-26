@@ -19,6 +19,10 @@ import { globalUndoStack } from '../safety/undoStack';
 import { globalSkillStore } from '../agent/skillStore';
 import { executeAgentTool } from '../agent/toolRegistry';
 import { globalBargeInController } from './bargeInController';
+import { evaluateTwoTierSafety } from '../safety/twoTierSafety';
+import { isHaltActive } from '../safety/killSwitch';
+import { globalSkydiveSession } from '../safety/skydiveSession';
+import { globalPrivacyRetention } from '../safety/privacyRetention';
 
 export type RealtimeSessionStatus = 'idle' | 'connecting' | 'live' | 'error' | 'closed';
 
@@ -763,6 +767,52 @@ export class RealtimeDuplexSession {
     name: string,
     args: Record<string, any>
   ): Promise<unknown> {
+    if (isHaltActive()) {
+      return { ok: false, blocked: true, error: 'Action refused: Emergency Kill Switch is tripped.' };
+    }
+    const sessionState = globalSkydiveSession.getState();
+    if (sessionState.mode === 'paused' || sessionState.mode === 'halted') {
+      return {
+        ok: false,
+        blocked: true,
+        error: `Action refused: Skydive session is ${sessionState.mode}.`,
+      };
+    }
+
+    const evaluation = await evaluateTwoTierSafety({
+      tool: name,
+      args,
+      userGoal: this.state.lastTranscript || `Live Duplex tool call: ${name}`,
+      policyMode: sessionState.policyMode,
+    });
+    if (evaluation.finalVerdict === 'block') {
+      globalPrivacyRetention.recordSafetyFlag({
+        severity: 'blocked',
+        category: 'destructive',
+        actionSummary: `Live Duplex blocked tool "${name}"`,
+        reason: evaluation.tier1.reasons.join('; ') || 'Blocked by Tier-1 safety gate.',
+      });
+      return {
+        ok: false,
+        blocked: true,
+        error: evaluation.tier1.reasons.join('; ') || 'Action blocked by safety gate.',
+      };
+    }
+    if (evaluation.finalVerdict === 'pause_for_user') {
+      globalPrivacyRetention.recordSafetyFlag({
+        severity: 'warning',
+        category: evaluation.tier1.mandatoryPauseCategory === 'deletion' ? 'destructive' : 'policy',
+        actionSummary: `Live Duplex paused tool "${name}"`,
+        reason: evaluation.tier1.reasons.join('; ') || 'Requires explicit user confirmation.',
+      });
+      return {
+        ok: false,
+        blocked: true,
+        pausedForApproval: true,
+        error: evaluation.tier1.reasons.join('; ') || 'Action requires explicit user confirmation before execution.',
+      };
+    }
+
     switch (name) {
       case 'undo_last': {
         return await globalUndoStack.undoLast();

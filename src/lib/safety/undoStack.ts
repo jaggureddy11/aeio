@@ -1,3 +1,6 @@
+import { isHaltActive } from './killSwitch';
+import { globalSkydiveSession } from './skydiveSession';
+
 export type ReversibleActionKind =
   | 'type_text'
   | 'file_write'
@@ -125,6 +128,20 @@ export class UndoStack {
    * Marks the entry undone only when inverse() resolves with ok: true.
    */
   async undoLast(): Promise<UndoLastResult> {
+    if (isHaltActive()) {
+      return {
+        undone: false,
+        message: 'Undo refused: Emergency Kill Switch is tripped.',
+      };
+    }
+    const sessionMode = globalSkydiveSession.getState().mode;
+    if (sessionMode === 'paused' || sessionMode === 'halted') {
+      return {
+        undone: false,
+        message: `Undo refused: Skydive session is ${sessionMode}.`,
+      };
+    }
+
     let target: UndoEntry | undefined;
     for (let i = this.entries.length - 1; i >= 0; i -= 1) {
       if (!this.entries[i].undone) {

@@ -1,3 +1,7 @@
+import { evaluateTwoTierSafety } from '../safety/twoTierSafety';
+import { isHaltActive } from '../safety/killSwitch';
+import { globalSkydiveSession } from '../safety/skydiveSession';
+
 export interface SkillStep {
   tool: string;
   args: Record<string, any>;
@@ -371,6 +375,30 @@ export class SkillStore {
     let errorMessage: string | undefined;
 
     for (const step of stepsToRun) {
+      if (isHaltActive()) {
+        failedStep = cloneStep(step);
+        errorMessage = 'Skill replay stopped: Emergency Kill Switch is tripped.';
+        break;
+      }
+      const sessionState = globalSkydiveSession.getState();
+      if (sessionState.mode === 'paused' || sessionState.mode === 'halted') {
+        failedStep = cloneStep(step);
+        errorMessage = `Skill replay stopped: Skydive session is ${sessionState.mode}.`;
+        break;
+      }
+      const safety = await evaluateTwoTierSafety({
+        tool: step.tool,
+        args: step.args,
+        userGoal: `Replay skill: ${skill.name}`,
+        policyMode: sessionState.policyMode,
+      });
+      if (safety.finalVerdict === 'block' || safety.finalVerdict === 'pause_for_user') {
+        failedStep = cloneStep(step);
+        errorMessage =
+          safety.tier1.reasons.join('; ') ||
+          `Skill step "${step.label}" halted by safety gate (${safety.finalVerdict}).`;
+        break;
+      }
       try {
         await executor(step);
         completedSteps += 1;

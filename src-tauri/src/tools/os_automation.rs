@@ -798,9 +798,7 @@ pub fn lock_screen() -> Result<AutomationResult, String> {
 /// Injects text directly into whichever desktop application currently has focus.
 /// Sets text to system clipboard and issues a simulated paste shortcut (Cmd+V on Mac, Ctrl+V on Windows/Linux).
 pub fn inject_text_to_active_app(text: &str) -> Result<AutomationResult, String> {
-    if crate::safety::kill_switch::is_halt_active() {
-        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
-    }
+    crate::safety::enforce_os_action_gate("inject_text", None)?;
     crate::tools::clipboard::write_clipboard(text)
         .map_err(|e| format!("Failed to write to clipboard for text injection: {}", e))?;
 
@@ -836,10 +834,7 @@ pub fn inject_text_to_active_app(text: &str) -> Result<AutomationResult, String>
 /// Captures the currently highlighted text from whichever desktop application currently has focus.
 /// Issues a simulated copy shortcut (Cmd+C on Mac, Ctrl+C on Windows/Linux) and reads the clipboard.
 pub fn capture_selected_text_from_active_app() -> Result<String, String> {
-    if crate::safety::kill_switch::is_halt_active() {
-        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
-    }
-    crate::session::ensure_session_can_act()?;
+    crate::safety::enforce_os_action_gate("capture_selected_text", None)?;
 
     #[cfg(all(target_os = "macos", not(test)))]
     {
@@ -867,9 +862,7 @@ pub fn capture_selected_text_from_active_app() -> Result<String, String> {
 
 /// Simulates a keyboard stroke for common navigation and control keys (Enter, Esc, Tab, Space, Arrows, etc.)
 pub fn simulate_key_press(key: &str) -> Result<AutomationResult, String> {
-    if crate::safety::kill_switch::is_halt_active() {
-        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
-    }
+    crate::safety::enforce_os_action_gate("simulate_key_press", None)?;
     let clean_key = key.trim().to_lowercase();
     #[cfg(all(target_os = "macos", not(test)))]
     {
@@ -981,9 +974,7 @@ pub fn simulate_key_press(key: &str) -> Result<AutomationResult, String> {
 
 /// Simulates scrolling (up, down, left, right)
 pub fn simulate_scroll(direction: &str, amount: u32) -> Result<AutomationResult, String> {
-    if crate::safety::kill_switch::is_halt_active() {
-        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
-    }
+    crate::safety::enforce_os_action_gate("simulate_scroll", None)?;
     let dir = direction.to_lowercase();
     let steps = amount.clamp(1, 50);
     #[cfg(all(target_os = "macos", not(test)))]
@@ -1037,13 +1028,11 @@ pub fn simulate_scroll(direction: &str, amount: u32) -> Result<AutomationResult,
 
 /// Launches a desktop application by name or opens common web services
 pub fn open_app(name: &str) -> Result<AutomationResult, String> {
-    if crate::safety::kill_switch::is_halt_active() {
-        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
-    }
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("App name cannot be empty".to_string());
     }
+    crate::safety::enforce_os_action_gate("open_app", Some(clean_name))?;
 
     let lower = clean_name.to_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -1449,13 +1438,11 @@ pub fn list_running_apps() -> Result<Vec<String>, String> {
 
 /// Brings a specific application to the foreground / focus.
 pub fn focus_app(name: &str) -> Result<AutomationResult, String> {
-    if crate::safety::kill_switch::is_halt_active() {
-        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
-    }
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("App name cannot be empty".to_string());
     }
+    crate::safety::enforce_os_action_gate("focus_app", Some(clean_name))?;
 
     #[cfg(target_os = "macos")]
     {
@@ -2173,9 +2160,31 @@ mod tests {
     }
 
     #[test]
+    fn test_os_automation_actions_fail_closed_when_gate_disabled_or_paused() {
+        let _lock = crate::safety::SAFETY_TEST_LOCK.lock().unwrap();
+        crate::safety::kill_switch::reset_kill_switch();
+        let prev = crate::safety::get_config_snapshot();
+        crate::safety::set_master_toggle(false);
+
+        assert!(inject_text_to_active_app("hello").is_err(), "inject_text must fail closed when master switch is off");
+        assert!(simulate_key_press("enter").is_err(), "simulate_key_press must fail closed when master switch is off");
+        assert!(simulate_scroll("down", 2).is_err(), "simulate_scroll must fail closed when master switch is off");
+        assert!(open_app("Terminal").is_err(), "open_app must refuse hard-blocked Terminal");
+
+        crate::safety::hydrate_computer_control_config(prev);
+    }
+
+    #[test]
     fn test_inject_text_clipboard_roundtrip() {
+        let _lock = crate::safety::SAFETY_TEST_LOCK.lock().unwrap();
+        let prev = crate::safety::get_config_snapshot();
+        crate::safety::kill_switch::reset_kill_switch();
+        crate::safety::set_master_toggle(true);
+
         let test_payload = "AEIO_AUTOMATION_TEST_PAYLOAD_9921";
         let res = inject_text_to_active_app(test_payload);
+        crate::safety::hydrate_computer_control_config(prev);
+
         assert!(res.is_ok());
         let res_val = res.unwrap();
         assert_eq!(res_val.action_type, "inject_text");
@@ -2187,17 +2196,30 @@ mod tests {
 
     #[test]
     fn test_simulate_key_press_valid_and_invalid() {
+        let _lock = crate::safety::SAFETY_TEST_LOCK.lock().unwrap();
+        let prev = crate::safety::get_config_snapshot();
+        crate::safety::kill_switch::reset_kill_switch();
+        crate::safety::set_master_toggle(true);
+
         let enter_res = simulate_key_press("enter");
+        let bad_res = simulate_key_press("invalid_super_key_999");
+        crate::safety::hydrate_computer_control_config(prev);
+
         assert!(enter_res.is_ok());
         assert_eq!(enter_res.unwrap().action_type, "key_press");
-
-        let bad_res = simulate_key_press("invalid_super_key_999");
         assert!(bad_res.is_err());
     }
 
     #[test]
     fn test_simulate_scroll_bounds() {
+        let _lock = crate::safety::SAFETY_TEST_LOCK.lock().unwrap();
+        let prev = crate::safety::get_config_snapshot();
+        crate::safety::kill_switch::reset_kill_switch();
+        crate::safety::set_master_toggle(true);
+
         let res = simulate_scroll("down", 5);
+        crate::safety::hydrate_computer_control_config(prev);
+
         assert!(res.is_ok());
         let val = res.unwrap();
         assert_eq!(val.action_type, "scroll");
