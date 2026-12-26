@@ -53,9 +53,9 @@ pub fn show_notch_window(app: &AppHandle) -> Result<bool, String> {
             }));
         }
 
+        crate::safety::overlay::exclude_window_from_capture(&window);
         let _ = window.set_always_on_top(true);
         let _ = window.show();
-        let _ = window.set_focus();
     }
 
     let _ = app.emit("notch-state-changed", &cloned);

@@ -18,6 +18,10 @@ import { DynamicIslandNotchWindow } from './components/chat/DynamicIslandNotchWi
 import { useVoiceStore } from './stores/voiceStore';
 import { globalProactiveCopilot } from './lib/agent/proactiveCopilot';
 import { globalProactiveHeartbeat } from './lib/agent/proactiveHeartbeat';
+import { globalSkydiveSession, SkydiveSessionState } from './lib/safety/skydiveSession';
+import { globalSkydiveRunner } from './lib/agent/realtimeLoop';
+import { globalAnnotationStore } from './lib/safety/annotations';
+import { triggerKillSwitch } from './lib/safety/killSwitch';
 import './App.css';
 
 export const App: React.FC = () => {
@@ -30,6 +34,8 @@ export const App: React.FC = () => {
     setKillSwitchTripped,
     overlayState,
     setOverlayState,
+    ambientProactive,
+    activeWindowAwareness,
   } = useSettingsStore();
 
   const { clearMessages } = useChatStore();
@@ -38,6 +44,9 @@ export const App: React.FC = () => {
   const [showOnboarding, setShowOnboarding] = useState(!hasCompletedOnboarding);
   const [isInitializing, setIsInitializing] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [skydiveState, setSkydiveState] = useState<SkydiveSessionState>(() =>
+    globalSkydiveSession.getState()
+  );
 
   const isOverlayWindow =
     typeof window !== 'undefined' && window.location.search.includes('overlay=true');
@@ -219,11 +228,40 @@ export const App: React.FC = () => {
     };
   }, [setOverlayState]);
 
-  // Start Contextual Desktop Proactive Copilot & Background Heartbeat Daemon
+  // Subscribe reactively to Skydive session state
   useEffect(() => {
-    globalProactiveCopilot.start(4000);
-    globalProactiveHeartbeat.start(20000);
+    const unsub = globalSkydiveSession.subscribe(setSkydiveState);
+    return () => {
+      unsub();
+    };
+  }, []);
 
+  // Gate Contextual Desktop Proactive Copilot on ambientProactive && activeWindowAwareness
+  useEffect(() => {
+    if (ambientProactive && activeWindowAwareness) {
+      globalProactiveCopilot.start(4000);
+    } else {
+      globalProactiveCopilot.stop();
+    }
+    return () => {
+      globalProactiveCopilot.stop();
+    };
+  }, [ambientProactive, activeWindowAwareness]);
+
+  // Gate Background Heartbeat Daemon on ambientProactive
+  useEffect(() => {
+    if (ambientProactive) {
+      globalProactiveHeartbeat.start(20000);
+    } else {
+      globalProactiveHeartbeat.stop();
+    }
+    return () => {
+      globalProactiveHeartbeat.stop();
+    };
+  }, [ambientProactive]);
+
+  // Keep manual system health check event listener active regardless of ambient toggle
+  useEffect(() => {
     let unlistenHealth: (() => void) | undefined;
     const isTauriEnv = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
     if (isTauriEnv) {
@@ -239,20 +277,69 @@ export const App: React.FC = () => {
     }
 
     return () => {
-      globalProactiveCopilot.stop();
-      globalProactiveHeartbeat.stop();
       if (unlistenHealth) unlistenHealth();
     };
   }, []);
 
   useEffect(() => {
+    let lastEscapeAt = 0;
+
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+
       if (e.key === 'Escape') {
+        const now = Date.now();
+        const sessionMode = globalSkydiveSession.getState().mode;
+        // Skydive spec: pressing Escape twice within 1s immediately halts active automation
+        if (now - lastEscapeAt <= 1000 && (sessionMode === 'running' || sessionMode === 'paused')) {
+          e.preventDefault();
+          globalSkydiveRunner.cancel();
+          globalSkydiveSession.halt('Escape pressed twice');
+          globalAnnotationStore.clear();
+          triggerKillSwitch('Escape pressed twice (Skydive emergency stop)');
+          lastEscapeAt = 0;
+          return;
+        }
+        lastEscapeAt = now;
+
         if (showOnboarding) {
           setShowOnboarding(false);
           return;
         }
-        hideWindow();
+        // Avoid accidentally clearing/hiding while user is typing in an active Skydive session
+        if (sessionMode !== 'running' && sessionMode !== 'paused') {
+          hideWindow();
+        }
+      }
+
+      // Skydive spec: Cmd/Ctrl + D flips between voice and text mode seamlessly
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        toggleVoiceHUD('agent');
+        return;
+      }
+
+      // Skydive spec: Space/Arrow keys can pause/resume active demo/task when not editing text
+      if (
+        !isEditingText &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        (globalSkydiveSession.getState().mode === 'running' ||
+          globalSkydiveSession.getState().mode === 'paused')
+      ) {
+        const mode = globalSkydiveSession.getState().mode;
+        if (mode === 'running') {
+          globalSkydiveSession.pause('Paused via Arrow key');
+          globalSkydiveRunner.pause('Paused via Arrow key');
+        } else {
+          globalSkydiveSession.resume();
+          globalSkydiveRunner.resume();
+        }
+        return;
       }
 
       // Global Voice HUD hotkey: Cmd/Ctrl + Shift + V or Cmd/Ctrl + J (Agent mode)
@@ -341,7 +428,7 @@ export const App: React.FC = () => {
     );
   }
 
-  const isHudVisible = killSwitchTripped || overlayState?.isActive;
+  const isHudVisible = killSwitchTripped || overlayState?.isActive || skydiveState.mode === 'paused';
 
   return (
     <div className="claude-app-shell">

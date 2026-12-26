@@ -54,7 +54,7 @@ describe('Deep Web Reader (readUrlContent)', () => {
     expect(res.status).toBe(200);
     expect(invoke).toHaveBeenCalledWith('read_url_content', {
       url: 'https://example.com',
-      max_chars: 500,
+      maxChars: 500,
     });
   });
 });

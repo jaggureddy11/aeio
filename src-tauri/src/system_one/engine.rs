@@ -141,7 +141,12 @@ impl SystemOneEngine {
         }
 
         for kw in negative_cues {
-            if instructions_lower.contains(kw) || state_str.contains(kw) {
+            let matched = if kw == "no" {
+                Self::contains_word(&instructions_lower, kw) || Self::contains_word(state_str, kw)
+            } else {
+                instructions_lower.contains(kw) || state_str.contains(kw)
+            };
+            if matched {
                 negative_weight += 1.5;
             }
         }
@@ -172,13 +177,43 @@ impl SystemOneEngine {
         }
     }
 
+    fn contains_word(haystack: &str, word: &str) -> bool {
+        let mut start = 0;
+        while let Some(pos) = haystack[start..].find(word) {
+            let abs_start = start + pos;
+            let abs_end = abs_start + word.len();
+            let before_ok = abs_start == 0
+                || !haystack[..abs_start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let after_ok = abs_end == haystack.len()
+                || !haystack[abs_end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if before_ok && after_ok {
+                return true;
+            }
+            let step = haystack[abs_start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            start = abs_start + step;
+        }
+        false
+    }
+
     fn evaluate_score(&self, q: &ScoreQuestion, state_str: &str) -> ScoreAnswer {
         let mut level_weights: HashMap<String, f64> = HashMap::new();
         let mut level_indices: HashMap<String, f64> = HashMap::new();
 
+        let mut sorted_levels: Vec<(&String, &String)> = q.levels.iter().collect();
+        sorted_levels.sort_by(|(a, _), (b, _)| a.cmp(b));
+
         let mut idx = 1.0;
-        for (lvl_key, lvl_desc) in &q.levels {
-            level_indices.insert(lvl_key.clone(), idx);
+        for (lvl_key, lvl_desc) in &sorted_levels {
+            level_indices.insert((*lvl_key).clone(), idx);
             let mut weight = 1.0;
 
             let lvl_lower = lvl_key.to_lowercase();
@@ -194,7 +229,7 @@ impl SystemOneEngine {
                 }
             }
 
-            level_weights.insert(lvl_key.clone(), weight);
+            level_weights.insert((*lvl_key).clone(), weight);
             idx += 1.0;
         }
 
@@ -204,17 +239,18 @@ impl SystemOneEngine {
         let mut highest_prob = -1.0;
         let mut weighted_score = 0.0;
 
-        for (lvl, weight) in level_weights {
+        for (lvl_key, _) in sorted_levels {
+            let weight = level_weights.get(lvl_key).copied().unwrap_or(0.0);
             let prob = if total_weight > 0.0 { weight / total_weight } else { 0.0 };
             let prob_rounded = (prob * 1000.0).round() / 1000.0;
             if prob_rounded > highest_prob {
                 highest_prob = prob_rounded;
-                best_level = lvl.clone();
+                best_level = lvl_key.clone();
             }
-            if let Some(idx_val) = level_indices.get(&lvl) {
+            if let Some(idx_val) = level_indices.get(lvl_key) {
                 weighted_score += prob * idx_val;
             }
-            level_probabilities.insert(lvl, prob_rounded);
+            level_probabilities.insert(lvl_key.clone(), prob_rounded);
         }
 
         let max_scale = (q.levels.len() as f64).max(1.0);
@@ -294,6 +330,80 @@ mod tests {
             assert!(ans.probability > 0.6);
         } else {
             panic!("Expected noul answer");
+        }
+    }
+
+    #[test]
+    fn test_noul_no_word_boundary() {
+        let engine = SystemOneEngine::new();
+        let mut questions = HashMap::new();
+        questions.insert(
+            "check".to_string(),
+            SystemOneQuestion::Noul(NoulQuestion {
+                instructions: "Evaluate input".to_string(),
+                criteria: None,
+            }),
+        );
+
+        // Words containing substring "no" should NOT trigger the negative cue "no"
+        let req_sub = SystemOneRequest {
+            state: serde_json::json!({ "text": "not node json know" }),
+            questions: questions.clone(),
+        };
+        let resp_sub = engine.evaluate(&req_sub);
+        if let Some(SystemOneAnswer::Noul(ans)) = resp_sub.answers.get("check") {
+            assert!((ans.probability - 0.5).abs() < 1e-6);
+        } else {
+            panic!("Expected noul answer");
+        }
+
+        // Exact word "no" SHOULD trigger the negative cue
+        let req_exact = SystemOneRequest {
+            state: serde_json::json!({ "text": "answer is no" }),
+            questions,
+        };
+        let resp_exact = engine.evaluate(&req_exact);
+        if let Some(SystemOneAnswer::Noul(ans)) = resp_exact.answers.get("check") {
+            assert!(ans.probability < 0.5);
+        } else {
+            panic!("Expected noul answer");
+        }
+    }
+
+    #[test]
+    fn test_evaluate_score_deterministic() {
+        let engine = SystemOneEngine::new();
+        let mut levels = HashMap::new();
+        levels.insert("1_low".to_string(), "minor".to_string());
+        levels.insert("2_med".to_string(), "moderate".to_string());
+        levels.insert("3_high".to_string(), "critical".to_string());
+
+        let mut questions = HashMap::new();
+        questions.insert(
+            "severity".to_string(),
+            SystemOneQuestion::Score(ScoreQuestion {
+                instructions: "Score severity".to_string(),
+                levels,
+            }),
+        );
+
+        let req = SystemOneRequest {
+            state: serde_json::json!({ "msg": "3_high critical issue" }),
+            questions,
+        };
+
+        let first = engine.evaluate(&req);
+        let first_score = match first.answers.get("severity") {
+            Some(SystemOneAnswer::Score(s)) => s.numeric_score,
+            _ => panic!("Expected score answer"),
+        };
+
+        for _ in 0..20 {
+            let resp = engine.evaluate(&req);
+            if let Some(SystemOneAnswer::Score(s)) = resp.answers.get("severity") {
+                assert_eq!(s.numeric_score, first_score);
+                assert_eq!(s.selected_level, "3_high");
+            }
         }
     }
 }

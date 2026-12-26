@@ -6,12 +6,18 @@ Aeio is a local-first personal AI assistant that lives on your desktop instead o
 
 ## Key Features
 
-- **Global Hotkey Access**: Summon Aeio from any application (`Cmd+Shift+Space` on macOS, `Ctrl+Shift+Space` on Windows/Linux) without switching contexts or opening browser tabs.
-- **Transparent, Editable Memory**: Auto-proposes and persists facts, preferences, projects, and contacts with BM25 keyword search, FTS5 full-text indexing, and cosine similarity vector retrieval.
-- **Agentic OS Execution**: Inspects frontmost application context, executes terminal commands, reads/searches files, and manipulates clipboard with strict human-in-the-loop confirmation for destructive actions.
-- **Local-First & Offline**: Powered primarily by open-weight models (such as Qwen3-Coder or DeepSeek) running strictly locally via Ollama inference, ensuring private files, prompt history, and system interactions never leave your machine. DeepSeek is supported as a local model via Ollama, never as a cloud BYOK service.
+- **Global Hotkey Access**: Summon Aeio from any application (`Cmd/Ctrl+Shift+Space` main window, `Cmd/Ctrl+Shift+V` Dynamic Island voice notch, `Cmd/Ctrl+Shift+O` screen inspect, `Cmd/Ctrl+D` instant voice↔text switch, `Esc×2` emergency stop).
+- **Skydive-Class Real-Time Desktop Control**:
+  - **Fast Native Capture**: Zero-subprocess macOS CoreGraphics + ImageIO ephemeral frame streaming (with drop-stale ring buffer, frame-diff dedup, and `screencapture` fallback).
+  - **Cross-Platform Accessibility Grounding**: Native macOS `AXUIElement` (`AXPress`), Windows UI Automation (`UIAutomationClient`), and Linux AT-SPI2 tree inspection for pixel-accurate, focus-safe targeting.
+  - **`Do` vs. `Guide` Mode**: Either act autonomously with a virtual cursor & click ripples, or draw click-through circles, arrows, highlights, and numbered guide steps without clicking.
+  - **HUD Self-Exclusion**: Overlay and notch windows exclude themselves from screenshots (`NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE`).
+- **Full-Duplex Live Voice & Barge-In**: Plugs OpenAI Realtime API and Gemini Live API directly into live PCM16 microphone streaming inside `VoiceHUD` (**Live Duplex** toggle), with instant playback flush and mid-task steering on barge-in. Also supports local Wake Word, Voicebox, Kokoro, ElevenLabs, and native TTS.
+- **Enterprise-Grade Safety & Cost Control**: Two-tier real-time safety stack (`evaluateTier1` `0.0055 ms` p50 + Tier 2 reviewer), indirect prompt-injection scanner & untrusted-content delimiters, physical mouse/key override & secure-input auto-pause, bounded hold (`250ms` default / `1000ms` max), SQLite-persisted allowlist, single-use SHA-256 approval nonces, sensitive data masking (Luhn cards, API keys, SSNs, passwords), sensitive-path & destructive-shell guards, and **`CostGuard` (`$0.00` = strict local-only lock)**.
+- **Power Tools**: Learned reusable skills & zero-token voice phrase shortcuts, built-in offline **Dry-Run Demo**, action-level **Undo Stack** (`"undo that"`), passive **Screen Watch Mode**, sandboxed Puppeteer browser operator, deep web reader, and MCP client.
+- **Transparent, Editable Memory**: Auto-proposes and persists facts, preferences, projects, and contacts with BM25 keyword search, FTS5 full-text indexing, and `sqlite-vec` cosine similarity vector retrieval.
+- **Local-First & Multi-Provider**: Runs offline via Ollama/Qwen, or with BYOK cloud providers (AWS Bedrock, Anthropic Claude, OpenAI, Google Gemini).
 - **Workspace Scoping**: Organize memories, conversations, and context into isolated project workspaces with zero cross-project leakage.
-- **Composite Design Aesthetic**: Dark obsidian palette (`#090a0c`, `#0f1115`), hairline borders, terracotta `#f05623` accents, and zero distracting emojis.
 
 ---
 
@@ -69,14 +75,23 @@ Aeio is a local-first personal AI assistant that lives on your desktop instead o
 
 Aeio maintains automated test suites across both frontend and backend layers:
 
-- **Frontend Tests (Vitest)**:
+- **Frontend Tests (Vitest — 59 files, 1,182 tests)**:
   ```bash
   npm test
   ```
+- **Cloud Proxy Tests (Vitest — 22 tests)**:
+  ```bash
+  cd server && npm test
+  ```
 - **Backend Tests (Cargo)**:
   ```bash
-  cargo test --manifest-path src-tauri/Cargo.toml
+  cargo test --manifest-path src-tauri/Cargo.toml --lib
   ```
+- **Reproducible Benchmarks** (see [BENCHMARKS.md](BENCHMARKS.md) — `11.62 MB` release binary, `0.0055 ms` p50 Tier-1 safety filter):
+  ```bash
+  node --experimental-strip-types scripts/benchmark.mjs
+  ```
+- **Architecture Decision Log**: See [decisions.md](decisions.md) (ADR-001 through ADR-019).
 - **5,000-Memory Scale Benchmark**:
   ```bash
   cargo test --manifest-path src-tauri/Cargo.toml -- --nocapture test_synthetic_5000_memories_search_benchmark

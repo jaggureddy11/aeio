@@ -1,6 +1,9 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { triggerKillSwitch } from '../../lib/safety/killSwitch';
+import { AnnotationOverlay } from './AnnotationOverlay';
+import { globalSkydiveSession, SkydiveSessionState } from '../../lib/safety/skydiveSession';
+import { globalSkydiveRunner } from '../../lib/agent/realtimeLoop';
 
 interface Props {
   isStandalone?: boolean;
@@ -14,19 +17,39 @@ export const ActiveControlHud: React.FC<Props> = ({ isStandalone = false }) => {
     overlayState,
   } = useSettingsStore();
 
-  const isHalted = killSwitchTripped || overlayState?.killSwitchTriggered;
-  const isActive = overlayState?.isActive && !isHalted;
+  const [sessionState, setSessionState] = useState<SkydiveSessionState>(() =>
+    globalSkydiveSession.getState()
+  );
 
-  if (!isActive && !isHalted) {
-    return null;
+  useEffect(() => {
+    const unsub = globalSkydiveSession.subscribe(setSessionState);
+    return () => {
+      unsub();
+    };
+  }, []);
+
+  const isHalted = killSwitchTripped || overlayState?.killSwitchTriggered;
+  const isPaused = sessionState.mode === 'paused' && !isHalted;
+  const isActive = overlayState?.isActive && !isHalted && !isPaused;
+
+  if (!isActive && !isHalted && !isPaused) {
+    return <AnnotationOverlay />;
   }
 
   const handleManualAbort = () => {
     triggerKillSwitch('Manual abort clicked on Active Control HUD');
   };
 
+  const handleResume = () => {
+    globalSkydiveSession.resume();
+    globalSkydiveRunner.resume();
+  };
+
+  const accentColor = isHalted ? '#ef4444' : isPaused ? '#f59e0b' : '#0FA958';
+
   return (
     <>
+      <AnnotationOverlay />
       {/* Screen Perimeter Glow */}
       <div
         aria-hidden="true"
@@ -38,9 +61,11 @@ export const ActiveControlHud: React.FC<Props> = ({ isStandalone = false }) => {
           bottom: 0,
           pointerEvents: 'none',
           zIndex: 99998,
-          border: isHalted ? '3px solid #ef4444' : '2px solid #0FA958',
+          border: isHalted ? '3px solid #ef4444' : `2px solid ${accentColor}`,
           boxShadow: isHalted
             ? 'inset 0 0 28px rgba(239, 68, 68, 0.45), 0 0 20px rgba(239, 68, 68, 0.45)'
+            : isPaused
+            ? 'inset 0 0 24px rgba(245, 158, 11, 0.35), 0 0 18px rgba(245, 158, 11, 0.35)'
             : 'inset 0 0 20px rgba(15, 169, 88, 0.35), 0 0 16px rgba(15, 169, 88, 0.35)',
           transition: 'all 0.2s ease-in-out',
         }}
@@ -58,15 +83,17 @@ export const ActiveControlHud: React.FC<Props> = ({ isStandalone = false }) => {
           right: 0,
           height: '42px',
           zIndex: 99999,
-          backgroundColor: isHalted ? '#991b1b' : '#0c1b13',
+          backgroundColor: isHalted ? '#991b1b' : isPaused ? '#451a03' : '#0c1b13',
           color: '#ffffff',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           padding: '0 16px',
-          borderBottom: isHalted ? '1px solid #ef4444' : '1px solid #0FA958',
+          borderBottom: `1px solid ${accentColor}`,
           boxShadow: isHalted
             ? '0 4px 20px rgba(185, 28, 28, 0.6)'
+            : isPaused
+            ? '0 4px 20px rgba(245, 158, 11, 0.4)'
             : '0 4px 20px rgba(15, 169, 88, 0.4)',
           fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
           fontSize: '12px',
@@ -87,29 +114,31 @@ export const ActiveControlHud: React.FC<Props> = ({ isStandalone = false }) => {
               width: '10px',
               height: '10px',
               borderRadius: '50%',
-              backgroundColor: isHalted ? '#ef4444' : '#0FA958',
-              boxShadow: isHalted
-                ? '0 0 8px #ef4444'
-                : '0 0 8px #0FA958',
-              animation: 'pulse 1.4s infinite ease-in-out',
+              backgroundColor: accentColor,
+              boxShadow: `0 0 8px ${accentColor}`,
+              animation: isPaused ? 'none' : 'pulse 1.4s infinite ease-in-out',
             }}
           />
           <span
             style={{
               padding: '2px 8px',
               borderRadius: '4px',
-              backgroundColor: isHalted ? '#ef4444' : '#0FA958',
-              color: isHalted ? '#ffffff' : '#072414',
+              backgroundColor: accentColor,
+              color: isHalted ? '#ffffff' : isPaused ? '#1c1003' : '#072414',
               fontWeight: 800,
               fontSize: '11px',
               letterSpacing: '0.04em',
             }}
           >
-            {isHalted ? 'EMERGENCY STOPPED' : 'AI ACTIVE SCREEN CONTROL'}
+            {isHalted
+              ? 'EMERGENCY STOPPED'
+              : isPaused
+              ? 'AUTOMATION PAUSED'
+              : 'AI ACTIVE SCREEN CONTROL'}
           </span>
 
           {/* Target App & Bundle ID */}
-          {!isHalted && overlayState?.targetAppName && (
+          {!isHalted && !isPaused && overlayState?.targetAppName && (
             <span
               style={{
                 color: '#d1fae5',
@@ -137,7 +166,7 @@ export const ActiveControlHud: React.FC<Props> = ({ isStandalone = false }) => {
             overflow: 'hidden',
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
-            color: isHalted ? '#fee2e2' : '#ecfdf5',
+            color: isHalted ? '#fee2e2' : isPaused ? '#fef3c7' : '#ecfdf5',
           }}
         >
           {isHalted ? (
@@ -147,6 +176,18 @@ export const ActiveControlHud: React.FC<Props> = ({ isStandalone = false }) => {
               <span style={{ opacity: 0.9 }}>
                 {overlayState?.killSwitchReason || killSwitchReason || 'Escape key held for >= 300ms'}
               </span>
+            </span>
+          ) : isPaused ? (
+            <span>
+              <strong>Skydive session paused</strong>
+              {sessionState.pauseReason ? (
+                <>
+                  {' '}&bull;{' '}
+                  <span style={{ opacity: 0.9 }}>{sessionState.pauseReason}</span>
+                </>
+              ) : (
+                ' — awaiting resume'
+              )}
             </span>
           ) : (
             <span>
@@ -169,7 +210,7 @@ export const ActiveControlHud: React.FC<Props> = ({ isStandalone = false }) => {
           )}
         </div>
 
-        {/* Right Side: Emergency Abort Instruction / Reset Action */}
+        {/* Right Side: Emergency Abort Instruction / Resume / Reset Action */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           {isHalted ? (
             <button
@@ -192,39 +233,62 @@ export const ActiveControlHud: React.FC<Props> = ({ isStandalone = false }) => {
               Reset Kill Switch
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={handleManualAbort}
-              data-testid="hold-esc-abort-badge"
-              title="Hold physical Escape key for 300ms or click to abort immediately"
-              style={{
-                pointerEvents: 'auto',
-                backgroundColor: 'rgba(239, 68, 68, 0.18)',
-                color: '#fca5a5',
-                border: '1px solid rgba(239, 68, 68, 0.4)',
-                padding: '4px 10px',
-                borderRadius: '4px',
-                fontSize: '11px',
-                fontWeight: 700,
-                cursor: 'pointer',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-              }}
-            >
-              <kbd
+            <>
+              {isPaused && (
+                <button
+                  type="button"
+                  onClick={handleResume}
+                  data-testid="hud-resume-btn"
+                  style={{
+                    pointerEvents: 'auto',
+                    padding: '4px 12px',
+                    backgroundColor: '#f59e0b',
+                    color: '#1c1003',
+                    border: 'none',
+                    borderRadius: '4px',
+                    fontWeight: 800,
+                    fontSize: '11px',
+                    cursor: 'pointer',
+                    boxShadow: '0 2px 6px rgba(0, 0, 0, 0.25)',
+                  }}
+                >
+                  Resume
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleManualAbort}
+                data-testid="hold-esc-abort-badge"
+                title="Hold physical Escape key for 300ms or click to abort immediately"
                 style={{
-                  backgroundColor: 'rgba(0,0,0,0.4)',
-                  padding: '1px 5px',
-                  borderRadius: '3px',
-                  fontSize: '10px',
-                  border: '1px solid rgba(255,255,255,0.2)',
+                  pointerEvents: 'auto',
+                  backgroundColor: 'rgba(239, 68, 68, 0.18)',
+                  color: '#fca5a5',
+                  border: '1px solid rgba(239, 68, 68, 0.4)',
+                  padding: '4px 10px',
+                  borderRadius: '4px',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
                 }}
               >
-                ESC
-              </kbd>
-              <span>HOLD ESC TO STOP</span>
-            </button>
+                <kbd
+                  style={{
+                    backgroundColor: 'rgba(0,0,0,0.4)',
+                    padding: '1px 5px',
+                    borderRadius: '3px',
+                    fontSize: '10px',
+                    border: '1px solid rgba(255,255,255,0.2)',
+                  }}
+                >
+                  ESC
+                </kbd>
+                <span>HOLD ESC TO STOP</span>
+              </button>
+            </>
           )}
         </div>
       </aside>

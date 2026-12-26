@@ -3,15 +3,78 @@ import react from "@vitejs/plugin-react";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execSync, spawnSync } from "node:child_process";
 
 const host = process.env.TAURI_DEV_HOST;
 
+const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+const BEDROCK_TARGET_URL_RE = /^https:\/\/bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com\//;
+const SAFE_KEYSTROKE_RE = /^[a-z0-9\-_=+[\];',./`]$/i;
+
+function extractHostname(hostHeader: string): string {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.startsWith("[")) {
+    const endBracket = trimmed.indexOf("]");
+    return endBracket !== -1 ? trimmed.slice(0, endBracket + 1) : trimmed;
+  }
+  const colonIdx = trimmed.indexOf(":");
+  return colonIdx !== -1 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+function isLocalRequest(req: any): boolean {
+  const remoteAddr = req.socket?.remoteAddress;
+  if (
+    remoteAddr &&
+    remoteAddr !== "127.0.0.1" &&
+    remoteAddr !== "::1" &&
+    remoteAddr !== "::ffff:127.0.0.1"
+  ) {
+    return false;
+  }
+
+  const hostHeader = req.headers?.host;
+  if (typeof hostHeader === "string" && hostHeader.trim()) {
+    if (!LOCAL_HOSTNAMES.has(extractHostname(hostHeader))) {
+      return false;
+    }
+  }
+
+  const originHeader = req.headers?.origin;
+  if (typeof originHeader === "string" && originHeader.trim()) {
+    try {
+      const originUrl = new URL(originHeader);
+      if (!LOCAL_HOSTNAMES.has(originUrl.hostname.toLowerCase())) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function rejectIfNonLocal(req: any, res: any): boolean {
+  if (!isLocalRequest(req)) {
+    res.statusCode = 403;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: "Forbidden: dev endpoint only accepts localhost requests" }));
+    return true;
+  }
+  return false;
+}
+
+function escapeAppleScript(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
 const awsCredentialsPlugin = (): Plugin => ({
   name: "aws-credentials-dev-endpoint",
   configureServer(server) {
-    server.middlewares.use("/api/aws-credentials", (_req, res) => {
+    server.middlewares.use("/api/aws-credentials", (req, res) => {
+      if (rejectIfNonLocal(req, res)) return;
       try {
         let accessKeyId = "";
         let secretAccessKey = "";
@@ -56,6 +119,13 @@ const awsCredentialsPlugin = (): Plugin => ({
     });
 
     server.middlewares.use("/api/bedrock-proxy", (req, res) => {
+      if (rejectIfNonLocal(req, res)) return;
+      if (req.method !== "POST") {
+        res.statusCode = 405;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
       let bodyData = "";
       req.on("data", (chunk) => {
         bodyData += chunk;
@@ -63,9 +133,30 @@ const awsCredentialsPlugin = (): Plugin => ({
       req.on("end", async () => {
         try {
           const targetUrl = req.headers["x-bedrock-target-url"] as string;
-          if (!targetUrl) {
+          if (!targetUrl || !BEDROCK_TARGET_URL_RE.test(targetUrl)) {
             res.statusCode = 400;
-            res.end(JSON.stringify({ error: "Missing x-bedrock-target-url header" }));
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ error: "Invalid or missing x-bedrock-target-url header" }));
+            return;
+          }
+          let parsedTarget: URL;
+          try {
+            parsedTarget = new URL(targetUrl);
+          } catch {
+            res.statusCode = 400;
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ error: "Malformed x-bedrock-target-url header" }));
+            return;
+          }
+          if (
+            parsedTarget.protocol !== "https:" ||
+            parsedTarget.username ||
+            parsedTarget.password ||
+            !/^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$/.test(parsedTarget.hostname)
+          ) {
+            res.statusCode = 400;
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ error: "Disallowed x-bedrock-target-url host" }));
             return;
           }
 
@@ -79,8 +170,8 @@ const awsCredentialsPlugin = (): Plugin => ({
             }
           }
 
-          const fetchResp = await fetch(targetUrl, {
-            method: req.method || "POST",
+          const fetchResp = await fetch(parsedTarget.toString(), {
+            method: "POST",
             headers: forwardHeaders,
             body: bodyData || undefined,
           });
@@ -107,6 +198,7 @@ const awsCredentialsPlugin = (): Plugin => ({
     });
 
     server.middlewares.use("/api/system-action", (req, res) => {
+      if (rejectIfNonLocal(req, res)) return;
       if (req.method !== "POST") {
         res.statusCode = 405;
         res.setHeader("Content-Type", "application/json");
@@ -150,10 +242,29 @@ const awsCredentialsPlugin = (): Plugin => ({
 
             case "open_target": {
               const target = String(args.target || args.url || "").trim();
-              if (target) {
-                spawnSync("open", [target]);
+              if (!target) {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: "Missing target URL" }));
+                return;
               }
-              result = { success: true, message: `Opened ${target}` };
+              let parsedTarget: URL;
+              try {
+                parsedTarget = new URL(target);
+              } catch {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: "open_target only allows valid http:// or https:// URLs" }));
+                return;
+              }
+              if (parsedTarget.protocol !== "http:" && parsedTarget.protocol !== "https:") {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: "open_target only allows http:// or https:// URLs" }));
+                return;
+              }
+              spawnSync("open", [parsedTarget.toString()]);
+              result = { success: true, message: `Opened ${parsedTarget.toString()}` };
               break;
             }
 
@@ -217,8 +328,13 @@ const awsCredentialsPlugin = (): Plugin => ({
               };
               if (keyCodeMap[key]) {
                 spawnSync("osascript", ["-e", `tell application "System Events" to key code ${keyCodeMap[key]}`]);
+              } else if (SAFE_KEYSTROKE_RE.test(key)) {
+                spawnSync("osascript", ["-e", `tell application "System Events" to keystroke "${escapeAppleScript(key)}"`]);
               } else {
-                spawnSync("osascript", ["-e", `tell application "System Events" to keystroke "${key}"`]);
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: "Unsupported or unsafe key" }));
+                return;
               }
               result = { success: true, message: `Key pressed: ${key}`, action_type: "key_press", payload: key };
               break;
@@ -226,7 +342,11 @@ const awsCredentialsPlugin = (): Plugin => ({
 
             case "simulate_scroll": {
               const dir = String(args.direction || "down").toLowerCase();
-              const amount = typeof args.amount === "number" ? args.amount : 6;
+              const rawAmount =
+                typeof args.amount === "number" && Number.isFinite(args.amount)
+                  ? Math.round(args.amount)
+                  : 6;
+              const amount = Math.min(50, Math.max(1, rawAmount));
               const keyCode = dir === "up" ? 126 : 125;
               const script = `tell application "System Events" to repeat ${amount} times\n key code ${keyCode}\n delay 0.05\n end repeat`;
               spawnSync("osascript", ["-e", script]);
@@ -291,8 +411,8 @@ const awsCredentialsPlugin = (): Plugin => ({
             }
 
             case "send_system_notification": {
-              const title = String(args.title || "Aeio Notification").replace(/"/g, '\\"');
-              const msg = String(args.message || "").replace(/"/g, '\\"');
+              const title = escapeAppleScript(String(args.title || "Aeio Notification"));
+              const msg = escapeAppleScript(String(args.message || ""));
               spawnSync("osascript", ["-e", `display notification "${msg}" with title "${title}"`]);
               result = { success: true, message: "Notification sent", action_type: "notification" };
               break;
@@ -372,8 +492,13 @@ const awsCredentialsPlugin = (): Plugin => ({
                   };
                   if (keyCodeMap[lk]) {
                     spawnSync("osascript", ["-e", `tell application "System Events" to key code ${keyCodeMap[lk]}`]);
+                  } else if (SAFE_KEYSTROKE_RE.test(lk)) {
+                    spawnSync("osascript", ["-e", `tell application "System Events" to keystroke "${escapeAppleScript(lk)}"`]);
                   } else {
-                    spawnSync("osascript", ["-e", `tell application "System Events" to keystroke "${lk}"`]);
+                    res.statusCode = 400;
+                    res.setHeader("Content-Type", "application/json");
+                    res.end(JSON.stringify({ error: "Unsupported or unsafe key in keyCombo" }));
+                    return;
                   }
                 }
               }
@@ -420,14 +545,22 @@ const awsCredentialsPlugin = (): Plugin => ({
             }
 
             case "capture_screen": {
-              const outputPath = String(args.outputPath || "/tmp/aeio_screenshot.png");
+              const tmpRoot = path.resolve(os.tmpdir());
+              const defaultPath = path.join(tmpRoot, "aeio_screenshot.png");
+              const outputPath = args.outputPath ? path.resolve(String(args.outputPath)) : defaultPath;
+              if (args.outputPath && !outputPath.startsWith(tmpRoot + path.sep)) {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: "capture_screen outputPath must be inside system temp directory" }));
+                return;
+              }
               spawnSync("screencapture", ["-x", outputPath]);
               result = { filePath: outputPath };
               break;
             }
 
             case "capture_screen_data": {
-              const tmpPath = "/tmp/aeio_screen_capture.png";
+              const tmpPath = path.join(os.tmpdir(), "aeio_screen_capture.png");
               spawnSync("screencapture", ["-x", tmpPath]);
               let width = 1920;
               let height = 1080;

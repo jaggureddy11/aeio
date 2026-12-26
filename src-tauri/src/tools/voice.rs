@@ -128,6 +128,7 @@ pub fn speak_text(
         let mut cmd = Command::new("say");
         cmd.arg("-v").arg(&chosen_voice);
         cmd.arg("-r").arg(words_per_minute.to_string());
+        cmd.arg("--");
         cmd.arg(spoken_payload);
 
         let child = cmd.spawn().map_err(|e| format!("Failed to spawn 'say' command: {}", e))?;
@@ -139,12 +140,17 @@ pub fn speak_text(
 
     #[cfg(target_os = "windows")]
     {
+        // Map WPM rate (default baseline 175 WPM) to SAPI Rate scale (-10..=10)
+        let sapi_rate: i32 = match rate {
+            Some(wpm) => (((wpm as i32) - 175) / 15).clamp(-10, 10),
+            None => 0,
+        };
         let ps_script = format!(
             "$voice = New-Object -ComObject SAPI.SpVoice;\
              $voice.Rate = {};\
              $voice.Speak('{}')",
-            0, // Default SAPI speed scale -10..10
-            clean_text.replace('\'', "''")
+            sapi_rate,
+            spoken_payload.replace('\'', "''")
         );
 
         let child = Command::new("powershell")
@@ -161,7 +167,8 @@ pub fn speak_text(
     {
         let mut cmd = Command::new("spd-say");
         cmd.arg("-r").arg("10");
-        cmd.arg(clean_text);
+        cmd.arg("--");
+        cmd.arg(spoken_payload);
 
         let child = cmd.spawn().map_err(|e| format!("Failed to spawn spd-say: {}", e))?;
 
@@ -170,9 +177,15 @@ pub fn speak_text(
         }
     }
 
+    let preview = if clean_text.chars().count() > 60 {
+        format!("{}...", clean_text.chars().take(60).collect::<String>())
+    } else {
+        clean_text.to_string()
+    };
+
     Ok(VoiceOutputResult {
         success: true,
-        message: format!("Spoken: \"{}\"", if clean_text.len() > 60 { format!("{}...", &clean_text[..60]) } else { clean_text.to_string() }),
+        message: format!("Spoken: \"{}\"", preview),
         voice_used: chosen_voice,
     })
 }
@@ -393,39 +406,71 @@ pub fn transcribe_audio_file(
     }
 
     // Try executing local whisper binary if present
-    if let Some(bin) = find_whisper_bin() {
-        let chosen_model = model.unwrap_or_else(|| "base.en".to_string());
-        if let Ok(out) = Command::new(bin)
-            .args(["--model", &chosen_model, "--output_format", "txt", file_path])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !text.is_empty() {
-                    return Ok(TranscriptionResult {
-                        success: true,
-                        text,
-                        language: "en".to_string(),
-                        duration_seconds: 1.0,
-                        confidence: 0.95,
-                        error: None,
-                    });
-                }
+    let approx_duration = ((meta.len() as f64) / 32000.0).max(0.1);
+    let Some(bin) = find_whisper_bin() else {
+        return Ok(TranscriptionResult {
+            success: false,
+            text: String::new(),
+            language: "en".to_string(),
+            duration_seconds: approx_duration,
+            confidence: 0.0,
+            error: Some(
+                "Local whisper binary not found. Install whisper-cli/whisper or set WHISPER_PATH."
+                    .to_string(),
+            ),
+        });
+    };
+
+    let chosen_model = model.unwrap_or_else(|| "base.en".to_string());
+    match Command::new(bin)
+        .args(["--model", &chosen_model, "--output_format", "txt", "--", file_path])
+        .output()
+    {
+        Ok(out) => {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Ok(TranscriptionResult {
+                    success: false,
+                    text: String::new(),
+                    language: "en".to_string(),
+                    duration_seconds: approx_duration,
+                    confidence: 0.0,
+                    error: Some(if stderr.is_empty() {
+                        format!("Whisper exited with status: {:?}", out.status.code())
+                    } else {
+                        format!("Whisper transcription failed: {}", stderr)
+                    }),
+                });
             }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                return Ok(TranscriptionResult {
+                    success: false,
+                    text: String::new(),
+                    language: "en".to_string(),
+                    duration_seconds: approx_duration,
+                    confidence: 0.0,
+                    error: Some("Whisper returned empty transcription output.".to_string()),
+                });
+            }
+            Ok(TranscriptionResult {
+                success: true,
+                text,
+                language: "en".to_string(),
+                duration_seconds: approx_duration,
+                confidence: 0.95,
+                error: None,
+            })
         }
+        Err(e) => Ok(TranscriptionResult {
+            success: false,
+            text: String::new(),
+            language: "en".to_string(),
+            duration_seconds: approx_duration,
+            confidence: 0.0,
+            error: Some(format!("Failed to execute whisper binary: {}", e)),
+        }),
     }
-
-    // Calculate approximate duration based on file size for 16kHz 16-bit mono PCM (32000 bytes/sec)
-    let approx_duration = (meta.len() as f64) / 32000.0;
-
-    Ok(TranscriptionResult {
-        success: true,
-        text: String::new(),
-        language: "en".to_string(),
-        duration_seconds: approx_duration.max(0.1),
-        confidence: 0.9,
-        error: None,
-    })
 }
 
 /// Transcribes audio from an in-memory base64 encoded audio buffer.
@@ -455,7 +500,18 @@ pub fn transcribe_audio_buffer(
         });
     }
 
-    let ext = format.unwrap_or_else(|| "wav".to_string());
+    let ext = match format
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wav") => "wav",
+        Some("webm") => "webm",
+        Some("ogg") => "ogg",
+        Some("mp3") => "mp3",
+        Some("m4a") => "m4a",
+        _ => "wav",
+    };
     let temp_dir = std::env::temp_dir();
     let temp_file_path = temp_dir.join(format!("aeio_audio_{}.{}", uuid::Uuid::new_v4(), ext));
 
@@ -589,9 +645,9 @@ pub fn get_default_global_hotkeys() -> Vec<GlobalHotkeyStatus> {
             description: "Summon voice HUD and begin listening immediately".to_string(),
         },
         GlobalHotkeyStatus {
-            hotkey: "CmdOrCtrl+Space".to_string(),
+            hotkey: "CmdOrCtrl+Shift+O".to_string(),
             is_registered: true,
-            description: "Fast-access voice assistant trigger".to_string(),
+            description: "Inspect active screen and capture visual context".to_string(),
         },
     ]
 }
@@ -647,8 +703,18 @@ mod tests {
     #[test]
     fn test_get_default_global_hotkeys_populated() {
         let keys = get_default_global_hotkeys();
-        assert!(keys.len() >= 3);
-        assert!(keys.iter().any(|k| k.hotkey.contains("Shift+V")));
+        assert_eq!(keys.len(), 3);
+        assert!(keys.iter().any(|k| k.hotkey == "CmdOrCtrl+Shift+Space"));
+        assert!(keys.iter().any(|k| k.hotkey == "CmdOrCtrl+Shift+V"));
+        assert!(keys.iter().any(|k| k.hotkey == "CmdOrCtrl+Shift+O"));
+    }
+
+    #[test]
+    fn test_speak_text_multibyte_unicode_no_panic() {
+        let long_unicode = "🚀✨こんにちは世界".repeat(10);
+        // Should never panic on UTF-8 char boundary slicing even if >60 bytes and >60 chars
+        let _ = speak_text(&long_unicode, None, None);
+        let _ = stop_speaking();
     }
 
     #[test]

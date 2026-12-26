@@ -1,4 +1,5 @@
 export * from './types';
+export * from './qwenCoder';
 export * from './ollama';
 export * from './claude';
 export * from './openai';

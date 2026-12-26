@@ -86,6 +86,56 @@ function formatDate(date: Date): { amzDate: string; dateStamp: string } {
   return { amzDate, dateStamp };
 }
 
+export const AVAILABLE_BACKEND_MODELS = [
+  {
+    id: 'amazon.nova-pro-v1:0',
+    name: 'Amazon Nova Pro',
+    provider: 'Amazon',
+    description: 'Flagship multimodal foundation model on AWS Bedrock with deep reasoning',
+  },
+  {
+    id: 'amazon.nova-lite-v1:0',
+    name: 'Amazon Nova Lite',
+    provider: 'Amazon',
+    description: 'High speed, cost-effective multimodal model for routine agent actions',
+  },
+  {
+    id: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
+    name: 'Claude 3.5 Sonnet v2',
+    provider: 'Anthropic',
+    description: 'Frontier reasoning and coding intelligence on AWS Bedrock',
+  },
+  {
+    id: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
+    name: 'Claude Sonnet 4.5',
+    provider: 'Anthropic',
+    description: 'Next-generation Claude Sonnet on AWS Bedrock',
+  },
+];
+
+export const ALLOWED_BEDROCK_MODEL_IDS = new Set(AVAILABLE_BACKEND_MODELS.map((m) => m.id));
+
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
+
+function getCanonicalUri(pathname: string): string {
+  const normalized = pathname || '/';
+  return normalized
+    .split('/')
+    .map((segment) => {
+      try {
+        return encodeRfc3986(decodeURIComponent(segment));
+      } catch {
+        return encodeRfc3986(segment);
+      }
+    })
+    .join('/');
+}
+
 async function signRequest(
   method: string,
   urlStr: string,
@@ -96,7 +146,7 @@ async function signRequest(
   const { amzDate, dateStamp } = formatDate(date);
   const parsedUrl = new URL(urlStr);
   const host = parsedUrl.host;
-  const canonicalUri = parsedUrl.pathname || '/';
+  const canonicalUri = getCanonicalUri(parsedUrl.pathname);
 
   const headers: Record<string, string> = {
     'content-type': 'application/json',
@@ -159,6 +209,12 @@ export async function invokeBedrockConverse(
 ): Promise<BedrockConverseResult> {
   const region = creds.region || 'ap-southeast-2';
   const modelId = options.modelId;
+
+  if (!modelId || typeof modelId !== 'string' || !ALLOWED_BEDROCK_MODEL_IDS.has(modelId)) {
+    throw new Error(
+      `Unsupported Bedrock model ID: "${String(modelId)}". Allowed models: ${Array.from(ALLOWED_BEDROCK_MODEL_IDS).join(', ')}`
+    );
+  }
 
   // Separate conversation and system messages
   const systemPromptBlocks: Array<{ text: string }> = [];

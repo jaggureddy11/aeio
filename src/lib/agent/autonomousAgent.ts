@@ -1,8 +1,11 @@
 import { getAvailableAgentTools, executeAgentTool } from './toolRegistry';
 import { orchestrateChat, ProviderMessage } from '../providers';
 import { speakJARVISFeedback, earcons } from '../voice/voiceEngine';
-import { ExecutionPlan, PlanStep, isDestructiveCommandClient, normalizeToolName } from './plan';
+import { ExecutionPlan, PlanStep, isDestructiveCommandClient, isGuiActionDestructive, normalizeToolName } from './plan';
 import { useSettingsStore } from '../../stores/settingsStore';
+import { isHaltActive } from '../safety/killSwitch';
+import { requireActionApproval } from '../safety/approvalGate';
+import { ActionIntent } from '../types/actionIntent';
 
 export type TaskStatus =
   | 'planning'
@@ -43,6 +46,11 @@ export interface TaskCallbacks {
   onStatusChange?: (status: TaskStatus, message?: string) => void;
   onFinished?: (report: string) => void;
   onError?: (error: string) => void;
+  onApprovalRequest?: (
+    intent: ActionIntent,
+    toolName: string,
+    args: Record<string, any>
+  ) => Promise<{ approved: boolean; reason?: string }>;
 }
 
 export function getSystemAutonomousPrompt(): string {
@@ -145,6 +153,18 @@ export class AutonomousTaskRunner {
     ];
 
     for (let stepIndex = 1; stepIndex <= maxSteps; stepIndex++) {
+      if (isHaltActive()) {
+        task.status = 'cancelled';
+        task.error = 'Emergency halt is active.';
+        if (task.plan) {
+          task.plan.status = 'cancelled';
+          task.plan.stoppedReason = task.error;
+        }
+        this.notifyListeners();
+        callbacks?.onStatusChange?.('cancelled', task.error);
+        return task;
+      }
+
       if (this.isCancelled) {
         task.status = 'cancelled';
         if (task.plan) {
@@ -186,7 +206,7 @@ export class AutonomousTaskRunner {
 
           const res = await fetch(`${proxyUrl}/v1/agent/step`, {
             method: 'POST',
-            signal: AbortSignal.timeout(2500),
+            signal: AbortSignal.timeout(8000),
             headers: {
               'Content-Type': 'application/json',
               'X-Installation-Id': settings.installationId,
@@ -284,11 +304,12 @@ export class AutonomousTaskRunner {
 
       // Classify safety / destructiveness of step
       const normalizedTool = normalizeToolName(decision.tool);
-      const isDestructive = isDestructiveCommandClient(
+      const isDestructive =
         normalizedTool === 'run_shell'
-          ? (decision.args?.command || decision.args?.cmd || '')
-          : ''
-      );
+          ? isDestructiveCommandClient(decision.args?.command || decision.args?.cmd || '')
+          : normalizedTool === 'gui_action'
+          ? isGuiActionDestructive(decision.args || {})
+          : normalizedTool === 'write_file';
 
       const planStep: PlanStep = {
         id: crypto.randomUUID(),
@@ -297,7 +318,7 @@ export class AutonomousTaskRunner {
         toolName: normalizedTool,
         args: decision.args || {},
         isDestructive,
-        status: 'running',
+        status: isDestructive ? 'pending' : 'running',
       };
 
       if (task.plan) {
@@ -308,18 +329,83 @@ export class AutonomousTaskRunner {
         }
       }
 
-      // 3. Execute Tool
+      // 3. Execute Tool (with kill-switch & approval gates)
+      if (isHaltActive()) {
+        planStep.status = 'cancelled';
+        task.status = 'cancelled';
+        task.error = 'Emergency halt is active.';
+        if (task.plan) {
+          task.plan.status = 'cancelled';
+          task.plan.stoppedReason = task.error;
+        }
+        this.notifyListeners();
+        callbacks?.onStatusChange?.('cancelled', task.error);
+        return task;
+      }
+
       let stepResult: any = null;
       let stepError: string | undefined = undefined;
 
-      try {
-        stepResult = await executeAgentTool(normalizedTool, decision.args || {});
-        planStep.status = 'completed';
-        planStep.result = stepResult;
-      } catch (err: any) {
-        stepError = err?.message || String(err);
-        planStep.status = 'failed';
-        planStep.error = stepError;
+      if (isDestructive) {
+        const intent: ActionIntent = {
+          naturalLanguageIntent: decision.thought || `Execute ${normalizedTool}`,
+          targetAppBundleId: String(decision.args?.app || decision.args?.targetAppBundleId || 'unknown.active_app'),
+          targetElementDescription: String(decision.args?.path || decision.args?.command || decision.args?.element || normalizedTool),
+          intendedStateChange:
+            normalizedTool === 'write_file'
+              ? 'FileOperation'
+              : normalizedTool === 'run_shell'
+              ? 'SystemChange'
+              : 'Unknown',
+        };
+
+        task.status = 'waiting_for_approval';
+        this.notifyListeners();
+        callbacks?.onStatusChange?.('waiting_for_approval', `Approval required for ${normalizedTool}`);
+
+        const approval = callbacks?.onApprovalRequest
+          ? await callbacks.onApprovalRequest(intent, normalizedTool, decision.args || {})
+          : await requireActionApproval(intent, {
+              targetAppName: decision.args?.app || normalizedTool,
+              overrideRiskLevel: 'High',
+            });
+
+        if (!approval.approved) {
+          stepError = approval.reason || `Approval rejected for ${normalizedTool}`;
+          planStep.status = 'failed';
+          planStep.error = stepError;
+          task.status = 'running';
+          this.notifyListeners();
+        } else {
+          task.status = 'running';
+          planStep.status = 'running';
+          this.notifyListeners();
+        }
+      }
+
+      if (!stepError) {
+        if (isHaltActive()) {
+          planStep.status = 'cancelled';
+          task.status = 'cancelled';
+          task.error = 'Emergency halt is active.';
+          if (task.plan) {
+            task.plan.status = 'cancelled';
+            task.plan.stoppedReason = task.error;
+          }
+          this.notifyListeners();
+          callbacks?.onStatusChange?.('cancelled', task.error);
+          return task;
+        }
+
+        try {
+          stepResult = await executeAgentTool(normalizedTool, decision.args || {});
+          planStep.status = 'completed';
+          planStep.result = stepResult;
+        } catch (err: any) {
+          stepError = err?.message || String(err);
+          planStep.status = 'failed';
+          planStep.error = stepError;
+        }
       }
 
       const stepRecord: AutonomousStep = {

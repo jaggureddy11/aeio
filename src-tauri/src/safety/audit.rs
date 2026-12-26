@@ -80,9 +80,10 @@ pub struct AuditReceipt {
 }
 
 /// Computes hex SHA-256 hash of a file on disk.
+/// Returns an error if the file does not exist or cannot be read.
 pub fn calculate_file_sha256(path: &Path) -> Result<String, String> {
     if !path.exists() {
-        return Ok("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string());
+        return Err(format!("File does not exist for SHA-256: {}", path.display()));
     }
 
     let mut file = File::open(path).map_err(|e| format!("Failed to open file for SHA-256: {}", e))?;
@@ -98,6 +99,20 @@ pub fn calculate_file_sha256(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn validate_audit_id(audit_id: &str) -> Result<(), String> {
+    if audit_id.is_empty()
+        || audit_id.contains("..")
+        || audit_id.contains('/')
+        || audit_id.contains('\\')
+        || !audit_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("Invalid audit_id '{}'", audit_id));
+    }
+    Ok(())
+}
+
 /// Resolves standard audit storage directory (`<app_data_dir>/audit`).
 pub fn get_audit_dir(app: Option<&AppHandle>) -> PathBuf {
     if let Some(app_handle) = app {
@@ -111,6 +126,7 @@ pub fn get_audit_dir(app: Option<&AppHandle>) -> PathBuf {
 
 /// Saves an immutable audit receipt to `<audit_dir>/receipts/<audit_id>.json`.
 pub fn record_audit_receipt(base_audit_dir: &Path, receipt: &AuditReceipt) -> Result<PathBuf, String> {
+    validate_audit_id(&receipt.audit_id)?;
     let receipts_dir = base_audit_dir.join("receipts");
     fs::create_dir_all(&receipts_dir).map_err(|e| format!("Failed to create receipts dir: {}", e))?;
 
@@ -154,6 +170,7 @@ pub fn list_audit_receipts(base_audit_dir: &Path, limit: Option<usize>) -> Resul
 
 /// Retrieves a specific receipt by ID.
 pub fn get_audit_receipt(base_audit_dir: &Path, audit_id: &str) -> Result<AuditReceipt, String> {
+    validate_audit_id(audit_id)?;
     let receipt_path = base_audit_dir.join("receipts").join(format!("{}.json", audit_id));
     if !receipt_path.exists() {
         return Err(format!("Audit receipt '{}' not found", audit_id));
@@ -163,6 +180,35 @@ pub fn get_audit_receipt(base_audit_dir: &Path, audit_id: &str) -> Result<AuditR
         .map_err(|e| format!("Failed to read receipt file: {}", e))?;
     serde_json::from_str::<AuditReceipt>(&content)
         .map_err(|e| format!("Invalid receipt format: {}", e))
+}
+
+/// Prunes oldest audit receipts beyond `max_keep` along with their paired before/after screenshots.
+/// Returns the number of receipts removed.
+pub fn prune_audit_receipts(base_audit_dir: &Path, max_keep: usize) -> Result<usize, String> {
+    let receipts = list_audit_receipts(base_audit_dir, None)?;
+    if receipts.len() <= max_keep {
+        return Ok(0);
+    }
+
+    let receipts_dir = base_audit_dir.join("receipts");
+    let mut removed = 0usize;
+    for receipt in receipts.into_iter().skip(max_keep) {
+        if validate_audit_id(&receipt.audit_id).is_ok() {
+            let receipt_path = receipts_dir.join(format!("{}.json", receipt.audit_id));
+            if receipt_path.exists() && fs::remove_file(&receipt_path).is_ok() {
+                removed += 1;
+            }
+        }
+        let pre = Path::new(&receipt.artifacts.pre_screenshot_path);
+        if pre.exists() {
+            let _ = fs::remove_file(pre);
+        }
+        let post = Path::new(&receipt.artifacts.post_screenshot_path);
+        if post.exists() {
+            let _ = fs::remove_file(post);
+        }
+    }
+    Ok(removed)
 }
 
 /// Executes a guarded action with pre/post-action screenshot capture,
@@ -215,10 +261,14 @@ pub fn execute_action_with_visual_audit(
     let execution_result = execute_guarded_action(app, request);
     let duration_ms = start_time.elapsed().as_millis() as u64;
 
-    // 3. Post-execution settle delay and capture (300ms window settling time)
-    std::thread::sleep(Duration::from_millis(300));
-    let _ = super::screenshot::capture_native_screenshot(&post_path);
-    let post_sha256 = calculate_file_sha256(&post_path).unwrap_or_else(|_| "hash_unavailable".to_string());
+    // 3. Skip settling delay and post-screenshot when policy denied execution
+    let post_sha256 = if execution_result.is_ok() {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = super::screenshot::capture_native_screenshot(&post_path);
+        calculate_file_sha256(&post_path).unwrap_or_else(|_| "hash_unavailable".to_string())
+    } else {
+        "skipped_policy_denied".to_string()
+    };
 
     let (status, kill_switched) = match &execution_result {
         Ok(res) => (res.status.clone(), is_halt_triggered()),
@@ -364,6 +414,7 @@ mod tests {
             step_number: 1,
             total_steps: 1,
             operator_approved: false,
+            approval_nonce: None,
         };
 
         // Execution should be refused by policy, but receipt logged
@@ -373,6 +424,72 @@ mod tests {
 
         reset_kill_switch();
         reset_config_for_tests();
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_audit_id_path_traversal_rejected() {
+        let temp_dir = std::env::temp_dir().join(format!("aeio_test_traversal_{}", uuid::Uuid::new_v4()));
+        assert!(get_audit_receipt(&temp_dir, "../etc/passwd").is_err());
+        assert!(get_audit_receipt(&temp_dir, "foo/bar").is_err());
+        assert!(get_audit_receipt(&temp_dir, "foo\\bar").is_err());
+        assert!(get_audit_receipt(&temp_dir, "").is_err());
+    }
+
+    #[test]
+    fn test_calculate_file_sha256_missing_file_errors() {
+        let missing = std::env::temp_dir().join(format!("definitely_missing_{}.png", uuid::Uuid::new_v4()));
+        let res = calculate_file_sha256(&missing);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_prune_audit_receipts_keeps_newest() {
+        let temp_dir = std::env::temp_dir().join(format!("aeio_test_prune_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        for i in 1..=4 {
+            let receipt = AuditReceipt {
+                audit_id: format!("gui-act-000{}", i),
+                session_id: "sess".to_string(),
+                timestamp: format!("2026-09-26T03:15:0{}.000Z", i),
+                action_type: "gui_click".to_string(),
+                intent: AuditIntent {
+                    natural_language: "Click".to_string(),
+                    target_app: "TextEdit".to_string(),
+                    bundle_id: "com.apple.textedit".to_string(),
+                    window_title: None,
+                    element: "btn".to_string(),
+                },
+                grounding: None,
+                safety_verdict: AuditSafetyVerdict {
+                    allowlisted: true,
+                    blacklisted: false,
+                    approval_required: false,
+                    user_approval_timestamp: None,
+                },
+                execution: AuditExecution {
+                    duration_ms: 10,
+                    status: "SUCCESS".to_string(),
+                    kill_switch_triggered: false,
+                },
+                artifacts: AuditArtifacts {
+                    pre_screenshot_path: String::new(),
+                    post_screenshot_path: String::new(),
+                    pre_screenshot_sha256: "a".to_string(),
+                    post_screenshot_sha256: "b".to_string(),
+                },
+            };
+            record_audit_receipt(&temp_dir, &receipt).unwrap();
+        }
+
+        let removed = prune_audit_receipts(&temp_dir, 2).unwrap();
+        assert_eq!(removed, 2);
+        let remaining = list_audit_receipts(&temp_dir, None).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].audit_id, "gui-act-0004");
+        assert_eq!(remaining[1].audit_id, "gui-act-0003");
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

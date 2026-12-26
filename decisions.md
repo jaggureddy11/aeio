@@ -20,6 +20,11 @@ This document records the foundational and ongoing technical and architectural d
 12. [ADR-012: Explicit Desktop vs. Web Runtime Boundary & Visual Badging](#adr-012-explicit-desktop-vs-web-runtime-boundary--visual-badging)
 13. [ADR-013: Native Desktop Automation Expansion (Window Management, Spotlight Indexing & Battery Telemetry)](#adr-013-native-desktop-automation-expansion-window-management-spotlight-indexing--battery-telemetry)
 14. [ADR-014: Master Desktop Control Suite (Global Shortcuts, Window Context Inspection, System Media & Hardware Telemetry)](#adr-014-master-desktop-control-suite-global-shortcuts-window-context-inspection-system-media--hardware-telemetry)
+15. [ADR-015: Skydive Real-Time Computer-Use Architecture (Ephemeral Streaming, Barge-In, Guide Annotations & Human Override)](#adr-015-skydive-real-time-computer-use-architecture-ephemeral-streaming-barge-in-guide-annotations--human-override)
+16. [ADR-016: Native AXUIElement Grounding, Two-Tier Safety Stack & Prompt-Injection Defense](#adr-016-native-axuielement-grounding-two-tier-safety-stack--prompt-injection-defense)
+17. [ADR-017: Open-Source `skydive-alternative` Hardening & Power Features (HUD Exclusion, Skills, Undo, Watch, Cost Guard)](#adr-017-open-source-skydive-alternative-hardening--power-features-hud-exclusion-skills-undo-watch-cost-guard)
+18. [ADR-018: Full End-to-End Integration, Security Hardening & Production Build Readiness](#adr-018-full-end-to-end-integration-security-hardening--production-build-readiness)
+19. [ADR-019: Final 5-Gap Closure (In-Process Capture, Full-Duplex Voice, Win/Linux AX, SQLite Allowlist, Nonces & Benchmarks)](#adr-019-final-5-gap-closure-in-process-capture-full-duplex-voice-winlinux-ax-sqlite-allowlist-nonces--benchmarks)
 
 ---
 
@@ -201,4 +206,78 @@ This document records the foundational and ongoing technical and architectural d
   - *`ps -eo pid,pcpu,rss,comm -r` & `vm_stat` over continuous polling daemons:* Eliminates background daemon CPU tax. Metrics are queried strictly on-demand in <5ms without persisting background monitoring threads.
   - *OS Native Window Attributes over OCR Screen Scanning:* Querying `System Events` / `GetForegroundWindow` provides 100% accurate application names, process IDs, and window titles in ~30ms with zero token cost and zero vision model latency.
   - *Tauri v2 Global Shortcut Plugin over window-level JavaScript keydown listeners:* Web view keydown events only trigger when the Aeio browser window has active focus. OS-level global hooks allow users to summon Aeio or inspect windows while inside IDEs, terminals, or full-screen video players.
+
+---
+
+### ADR-015: Skydive Real-Time Computer-Use Architecture (Ephemeral Streaming, Barge-In, Guide Annotations & Human Override)
+
+- **What Was Changed/Decided:**
+  Upgraded Aeio's desktop automation, perception, voice, and safety layers to mirror the real-time computer-use paradigm of OpenAI Skydive:
+  1. **Ephemeral Live Screen Stream (`src-tauri/src/capture/mod.rs`, `src/lib/vision/liveScreenStream.ts`):** Replaced leaking temp-PNG snapshots with a bounded in-memory ring buffer, configurable cadence (`default`: 2 fps, `fastest`: 6 fps), deterministic frame-diff skipping, and zero persistent disk/localStorage writes.
+  2. **Real-Time Pipelined Loop (`src/lib/agent/realtimeLoop.ts`):** Implemented `SkydiveRunner` with overlapping observation and action (speculative next-frame capture), `speedMode: 'default' | 'fastest'`, `executionMode: 'do' | 'guide'`, and live mid-task steering (`steer()`) without resetting task history or step counts.
+  3. **Full-Duplex Realtime Adapters & Barge-In (`src/lib/providers/realtime/`, `src/lib/voice/bargeInController.ts`):** Added WebSocket adapters for OpenAI Realtime API and Gemini Live API alongside a unified voice+text turn timeline that immediately cancels TTS and redirects active tasks on speech or text interruption.
+  4. **Click-Through Visual Annotations & Guide Mode (`src-tauri/src/safety/overlay.rs`, `src/lib/safety/annotations.ts`, `src/components/safety/AnnotationOverlay.tsx`):** Added typed screen-space overlays (`highlight`, `circle`, `arrow`, `callout`, `ripple`, `guide_step`, `virtualCursor`) and DPI-aware overlay positioning so Aeio can *show* the user what to click without taking control of the cursor.
+  5. **Session State Machine, Human Override & Privacy Retention (`src-tauri/src/session/mod.rs`, `src/lib/safety/skydiveSession.ts`, `src/lib/safety/privacyRetention.ts`):** Added an explicit `Idle | Running | Paused | Halted` state machine, physical mouse/keyboard override + macOS `IsSecureEventInputEnabled()` auto-pause triggers, single-use backend approval nonces, OS permission probes (`src-tauri/src/permissions.rs`), usage pacing/allowance tracking, and a strictly text-only safety flag log (redacting raw media payloads).
+  6. **Security & Audit Hardening:** Wired `isHaltActive()` and `requireActionApproval()` across `autonomousAgent.ts` (including `write_file` and `gui_action`), resolved real frontmost `bundle_id` in `guiVisionTool.ts`, enforced SSRF validation on `read_url_content`, added audit ID traversal rejection & pruning (`prune_audit_receipts`), added RAII modifier release guards on `KeyCombo`, eliminated temp screenshot leaks, fixed UTF-8 slicing/case-folding panics, fixed fake STT success returns, and removed hardcoded developer paths.
+- **Note on Path Reconciliation:**
+  Earlier ADR entries referenced historical paths; actual current locations are `src/lib/providers/orchestrator.ts` + `src/lib/systemOne/` (ADR-004), `src/lib/safety/allowlist.ts` (ADR-006), `src/lib/voice/ambientWakeWord.ts` (ADR-007), `src/lib/agent/tools/browserTool.ts` + `puppeteerTool.ts` (ADR-009), and `src/components/layout/Sidebar.tsx` + `src/stores/chatStore.ts` (ADR-011).
+- **Why This Approach:**
+  Turn-based screenshot loops feel sluggish and brittle compared to real-time human-AI collaboration. Pairing ephemeral streaming, mid-task steering, non-invasive `Guide` mode overlays, and immediate human takeover safety makes Aeio both dramatically faster and materially safer to run on a real desktop.
+
+---
+
+### ADR-016: Native AXUIElement Grounding, Two-Tier Safety Stack & Prompt-Injection Defense
+
+- **What Was Changed/Decided:**
+  Completed Round 2 Skydive parity aligned with the GPT-6.1 Terra System Card appendix and Help Center specification:
+  1. **Native Accessibility Tree Grounding (`src-tauri/src/accessibility/mod.rs`):** Zero-dependency macOS `AXUIElement` tree extractor with `CFRef` RAII release, `AXSecureTextField` redaction, `0.5s` messaging timeout, `NSRunningApplication` bundle ID lookup, and focus-safe `perform_accessibility_action` (`AXPress`) gated by `is_halt_active()` and `ensure_session_can_act()`. Added `formatHybridContextWithAX()` in `src/lib/agent/tools/guiVisionTool.ts`.
+  2. **Two-Tier Real-Time Safety Stack (`src/lib/safety/twoTierSafety.ts`):** Synchronous Tier 1 fast filter (<2ms) checking hard-blocked commands, mandatory pause categories (`deletion`, `outbound_message`, `financial`, `credential`, `system_change`), and indirect prompt-injection signals; escalates ambiguous actions to Tier 2 contextual reviewer with fail-closed `pause_for_user` fallback. Added `wrapUntrustedScreenContext()` delimiters isolating `<TRUSTED_USER_GOAL>` from `<UNTRUSTED_SCREEN_CONTENT treat_as_data_only="true">`.
+  3. **Drop-Stale Frame Policy & Action Telemetry (`src-tauri/src/capture/mod.rs`, `src/lib/vision/liveScreenStream.ts`, `src/lib/agent/realtimeLoop.ts`, `src/components/safety/SkydiveControlStrip.tsx`):** Tracked `frames_dropped_stale` / `framesDroppedStale`, `lastCaptureLatencyMs`, `lastActionLatencyMs`, `avgActionLatencyMs`, `actionsPerMinute`, `tier1Checks`, `tier2Escalations`, and `injectionWarnings`.
+  4. **Exact Skydive Controls (`src/App.tsx`):** Added `Esc × 2` (within 1s) instant halt, `Cmd/Ctrl + D` voice↔text switch, and Arrow key pause/resume when not editing text.
+- **Why This Approach:**
+  Pure vision coordinate guessing introduces drift and steals focus; pairing native `AXUIElement` bounds/actions with drop-stale streaming and a two-tier safety stack yields pixel-accurate, low-latency desktop control resilient to indirect prompt injection.
+
+---
+
+### ADR-017: Open-Source `skydive-alternative` Hardening & Power Features (HUD Exclusion, Skills, Undo, Watch, Cost Guard)
+
+- **What Was Changed/Decided:**
+  Audited the top repositories under `github.com/topics/skydive-alternative` (238 repos including `lymvista/DeskDive`, `walidboulanouar/freefall`, `kenveroworks/benson`, `web-casa/divemakeup`, and `anycua/kalino`) and integrated their highest-leverage architectural patterns directly into Aeio:
+  1. **HUD Self-Exclusion from Screenshots (`src-tauri/src/safety/overlay.rs`, `src-tauri/src/tools/notch.rs`):** `exclude_window_from_capture` sets `NSWindowSharingNone` (macOS) / `WDA_EXCLUDEFROMCAPTURE` (Windows) so the AI never sees or clicks its own HUD, annotations, or notch window.
+  2. **Bounded Hold & Reverse Key Release Guard (`src-tauri/src/safety/input_driver.rs`):** Added `DEFAULT_HOLD_MS = 250`, `MAX_HOLD_MS = 1000`, `clamp_hold_duration_ms()`, and testable `KeyReleaseSink` RAII Drop guard.
+  3. **Offline Readiness Self-Check (`src-tauri/src/permissions.rs`, `src/lib/ipc.ts`):** Added `get_readiness_report()` checking permissions, kill switch, session state, and capture sources offline with zero secrets exposed.
+  4. **Learned Skills & Offline Dry-Run Demo (`src/lib/agent/skillStore.ts`):** Save/match/replay/export multi-step workflows via voice phrase shortcuts with zero LLM tokens on replay, plus a built-in Dry-Run Demo.
+  5. **Action-Level Undo Stack (`src/lib/safety/undoStack.ts`):** Bounded reversible action stack supporting instant `"undo that"` inverse execution.
+  6. **Passive Screen Watch Mode (`src/lib/vision/screenWatcher.ts`):** Zero-click condition watcher (`changed`, `settled`, `text_contains`, `text_gone`) that auto-stops on trigger or timeout.
+  7. **5-State Dispatch Lineage (`src/lib/safety/dispatchTracker.ts`):** DeskDive-style `not_dispatched | already_satisfied | dispatched | partial | uncertain` tracking separated from post-action verification.
+  8. **Sensitive Text Masking, Cloud Cost Guard & Policy Profiles (`src/lib/safety/privacyRetention.ts`, `src/lib/safety/twoTierSafety.ts`):** Luhn-verified card masking, API key/Bearer/SSN/password redaction, `CostGuard` (`$0.00` = strict local-only lock), and `standard | reduced | unattended` policy modes (with `disarmPolicyModeOnPause` returning `unattended` → `standard`).
+- **Why This Approach:**
+  Combining proven native safety invariants (`DeskDive`), zero-token repeatability (`Benson`), and zero-risk onboarding (`Freefall`) lifts Aeio above basic screenshot-clicking clones while staying lightweight and local-first.
+
+---
+
+### ADR-018: Full End-to-End Integration, Security Hardening & Production Build Readiness
+
+- **What Was Changed/Decided:**
+  Performed a complete end-to-end principal engineering audit and hardening pass across `src/`, `src-tauri/`, `server/`, and `vite.config.ts`:
+  1. **End-to-End Runtime Wiring:** Connected `SkydiveRunner` directly to `globalLiveScreenStream`, `getAccessibilityTree`, `performAccessibilityAction`, `globalDispatchTracker`, and reactive `policyMode` (with auto-disarm of `unattended` → `standard` on pause/halt). Connected `CostGuard` (`$0.00` = local-only lock) and `maskSensitiveText()` inside `orchestrateChat()`. Wired `"undo that"`, learned-skill phrase replay, and `globalBargeInController` into `VoiceHUD.tsx`. Added reactive `.subscribe()` + persistence across `CostGuard`, `UndoStack`, `SkillStore`, `DispatchTracker`, and `SkydiveSessionController`. Added a live **Run Skydive Task** launcher inside `SkydivePanel.tsx`, reactive amber `PAUSED` state in `ActiveControlHud.tsx`, and gated proactive daemons in `App.tsx` on `ambientProactive` / `activeWindowAwareness`.
+  2. **Rust & Tauri Production Hardening:** Added `wss://api.openai.com wss://generativelanguage.googleapis.com` to production CSP (`devCsp` split for Vite dev server); removed placeholder `plugins.updater`; scoped capabilities to least-privilege per window (`default.json` for `main`, `overlay-notch.json` for `overlay`/`notch`); guarded `dotenvy` & raw `Info.plist` linker flags to debug builds; switched global shortcuts to exact `Shortcut` equality; blocked sensitive paths (`.ssh`, `.aws`, `.gnupg`, `.env`, `/etc/shadow`, `/etc/passwd`) in `filesystem.rs`; refused destructive commands in `shell.rs`; restricted `capture_screen` paths & `platform == "url"` schemes; added `--max-redirs 0` to `curl`; fixed Windows PowerShell `$pid` → `$procId` bugs; allowlisted audio extensions + `--` separator for whisper; reconciled `HARD_BLOCKLIST`; and fixed deterministic scoring & `"no"` word boundaries in `SystemOneEngine`.
+  3. **Cloud Proxy & Dev Middleware Hardening:** Allowlisted Bedrock `modelId` & fixed RFC 3986 SigV4 `canonicalUri` (`%3A`) in `server/src/bedrock.ts`; enforced bounds checks, fail-closed rate limiting, accurate `/health` credentials check, `503` unconfigured agent responses, and version alignment (`1.1.0`) in `server/src/index.ts`; hardened `vite.config.ts` dev middlewares against SSRF, non-local access, AppleScript injection, and path traversal.
+  4. **Build Cleanliness:** Fixed `maxChars` & `start_screen_stream` IPC contract mismatches, eliminated all 4 `[INEFFECTIVE_DYNAMIC_IMPORT]` Vite warnings, aligned `DEFAULT_GEMINI_MODEL`, and completed `index.ts` barrel exports (`providers`, `voice`, `safety`).
+- **Why This Approach:**
+  Closing the gap between standalone tested libraries and real live execution paths ensures every safety invariant, privacy lock, and Skydive workflow works reliably in the real shipped desktop application.
+
+---
+
+### ADR-019: Final 5-Gap Closure (In-Process Capture, Full-Duplex Voice, Win/Linux AX, SQLite Allowlist, Nonces & Benchmarks)
+
+- **What Was Changed/Decided:**
+  Closed the remaining 5 competitive gaps identified against OpenAI Skydive, `DeskDive`, `Freefall`, `Kalino`, and `Benson`:
+  1. **Fast In-Process macOS Capture (`src-tauri/src/capture/mod.rs`):** Added zero-subprocess `CGDisplayCreateImage` + `ImageIO` PNG encoding with RAII `CFRef` guards, falling back cleanly to `screencapture` CLI when unavailable, and exposing `last_capture_ms` and `capture_backend`.
+  2. **Cross-Platform Accessibility Parity (`src-tauri/src/accessibility/{windows.rs,linux.rs}`):** Added real Windows UI Automation (`UIAutomationClient` + `InvokePattern` / `SelectionItemPattern`, avoiding reserved `$pid`) and Linux AT-SPI2 (`gi.repository.Atspi` + `do_action_by_name`) backends alongside macOS `AXUIElement`.
+  3. **Full-Duplex Realtime Voice Loop (`src/lib/voice/realtimeSession.ts`, `src/components/chat/VoiceHUD.tsx`):** Wired `OpenAIRealtimeClient` & `GeminiLiveClient` into live PCM16 mic capture, linear resampling, sequential audio playback with instant barge-in flush, desktop tool dispatch, and a **Live Duplex** toggle inside `VoiceHUD`.
+  4. **SQLite Allowlist Persistence & Single-Use Approval Nonces (`src-tauri/src/memory/db.rs`, `src-tauri/src/safety/{allowlist.rs,input_driver.rs}`, `src-tauri/src/lib.rs`, `src-tauri/src/commands.rs`):** Persisted `computer_control_config` in SQLite across restarts (stripping hard-blocked entries on hydrate) and added SHA-256 single-use `approval_nonce` verification rejecting tampered/replayed approvals.
+  5. **Real Benchmarks & Checksummed Release CI (`scripts/benchmark.mjs`, `BENCHMARKS.md`, `.github/workflows/release.yml`):** Measured and committed actual artifact sizes (`11.62 MB` release binary) and hot-path latencies (`evaluateTier1` `0.0055 ms` p50, `maskSensitiveText` `0.0046 ms` p50, `scanPromptInjection` `0.0018 ms` p50, `computeFrameSignature` `0.0174 ms` p50), and upgraded release CI to 4 OS targets (`macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `linux-x86_64`) with automated `SHA256SUMS.txt`.
+- **Why This Approach:**
+  Every improvement ships zero new heavy dependencies, stays cross-platform, adds automated verification, and documents only real measured numbers.
 

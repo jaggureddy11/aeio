@@ -256,22 +256,40 @@ pub fn get_computer_control_settings() -> crate::safety::ComputerControlConfig {
 }
 
 #[tauri::command]
-pub fn set_computer_control_enabled(enabled: bool) -> Result<(), String> {
+pub fn set_computer_control_enabled(
+    state: State<MemoryManager>,
+    enabled: bool,
+) -> Result<(), String> {
     crate::safety::set_master_toggle(enabled);
-    Ok(())
+    let snapshot = crate::safety::get_config_snapshot();
+    state
+        .db()
+        .save_computer_control_config(snapshot.enabled, &snapshot.allowlist)
 }
 
 #[tauri::command]
 pub fn add_to_computer_control_allowlist(
+    state: State<MemoryManager>,
     bundle_id: String,
 ) -> Result<crate::safety::BundleValidationResult, String> {
-    crate::safety::add_bundle_to_allowlist(&bundle_id)
+    let validation = crate::safety::add_bundle_to_allowlist(&bundle_id)?;
+    let snapshot = crate::safety::get_config_snapshot();
+    state
+        .db()
+        .save_computer_control_config(snapshot.enabled, &snapshot.allowlist)?;
+    Ok(validation)
 }
 
 #[tauri::command]
-pub fn remove_from_computer_control_allowlist(bundle_id: String) -> Result<(), String> {
+pub fn remove_from_computer_control_allowlist(
+    state: State<MemoryManager>,
+    bundle_id: String,
+) -> Result<(), String> {
     crate::safety::remove_bundle_from_allowlist(&bundle_id);
-    Ok(())
+    let snapshot = crate::safety::get_config_snapshot();
+    state
+        .db()
+        .save_computer_control_config(snapshot.enabled, &snapshot.allowlist)
 }
 
 #[tauri::command]
@@ -357,9 +375,87 @@ pub fn execute_computer_action(
     crate::safety::execute_guarded_action(Some(&app), &request)
 }
 
+fn resolve_path_with_existing_ancestor(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("Dangling symlink is not allowed in screenshot output path.".to_string());
+    }
+
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        } else {
+            return Err("Invalid screenshot output path.".to_string());
+        }
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+            _ => return Err("Screenshot output path parent directory does not exist.".to_string()),
+        }
+    }
+
+    let mut resolved = std::fs::canonicalize(cursor)
+        .map_err(|e| format!("Failed to canonicalize screenshot parent directory: {}", e))?;
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn validate_capture_screen_path(
+    output_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let trimmed = output_path.trim();
+    if trimmed.is_empty() {
+        return Err("Screenshot output path cannot be empty.".to_string());
+    }
+    let path = std::path::Path::new(trimmed);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Path traversal ('..') is not allowed in screenshot output path.".to_string());
+    }
+    let is_png = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    if !is_png {
+        return Err("Screenshot output path must end with '.png'.".to_string());
+    }
+
+    let resolved = resolve_path_with_existing_ancestor(path)?;
+    let in_allowed_root = allowed_roots.iter().any(|root| {
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        resolved.starts_with(&canon_root)
+    });
+    if !in_allowed_root {
+        return Err(
+            "Screenshot output path must be inside the system temp directory or app data directory."
+                .to_string(),
+        );
+    }
+
+    Ok(resolved)
+}
+
 #[tauri::command]
-pub fn capture_screen(output_path: String) -> Result<String, String> {
-    crate::safety::capture_native_screenshot(std::path::Path::new(&output_path))
+pub fn capture_screen(app: tauri::AppHandle, output_path: String) -> Result<String, String> {
+    use tauri::Manager;
+    let mut allowed_roots = vec![std::env::temp_dir()];
+    if let Ok(app_data_dir) = app.path().app_data_dir() {
+        allowed_roots.push(app_data_dir);
+    }
+    let validated = validate_capture_screen_path(&output_path, &allowed_roots)?;
+    crate::safety::capture_native_screenshot(&validated)
         .map(|p| p.to_string_lossy().to_string())
 }
 
@@ -402,6 +498,176 @@ pub fn get_audit_receipt(
 ) -> Result<crate::safety::AuditReceipt, String> {
     let audit_dir = crate::safety::get_audit_dir(Some(&app));
     crate::safety::get_audit_receipt(&audit_dir, &audit_id)
+}
+
+#[tauri::command]
+pub fn prune_audit_receipts(
+    app: tauri::AppHandle,
+    max_keep: usize,
+) -> Result<usize, String> {
+    let audit_dir = crate::safety::get_audit_dir(Some(&app));
+    crate::safety::prune_audit_receipts(&audit_dir, max_keep)
+}
+
+// Overlay Annotations & Virtual Cursor Commands (Skydive Visual Guidance Layer)
+#[tauri::command]
+pub fn set_overlay_annotations(
+    app: tauri::AppHandle,
+    annotations: Vec<crate::safety::OverlayAnnotation>,
+) -> Result<crate::safety::OverlayAnnotationsPayload, String> {
+    Ok(crate::safety::set_overlay_annotations(Some(&app), annotations))
+}
+
+#[tauri::command]
+pub fn clear_overlay_annotations(
+    app: tauri::AppHandle,
+) -> Result<crate::safety::OverlayAnnotationsPayload, String> {
+    Ok(crate::safety::clear_overlay_annotations(Some(&app)))
+}
+
+#[tauri::command]
+pub fn set_virtual_cursor(
+    app: tauri::AppHandle,
+    cursor: crate::safety::VirtualCursorState,
+) -> Result<crate::safety::OverlayAnnotationsPayload, String> {
+    Ok(crate::safety::set_virtual_cursor(Some(&app), cursor))
+}
+
+#[tauri::command]
+pub fn set_overlay_interactive(
+    app: tauri::AppHandle,
+    interactive: bool,
+) -> Result<crate::safety::OverlayAnnotationsPayload, String> {
+    crate::safety::set_overlay_interactive(Some(&app), interactive)
+}
+
+// OS Permissions Preflight Commands
+#[tauri::command]
+pub fn check_permissions() -> crate::permissions::PermissionStatus {
+    crate::permissions::check_permissions()
+}
+
+#[tauri::command]
+pub fn request_permission(kind: String) -> Result<bool, String> {
+    crate::permissions::request_permission(&kind)
+}
+
+#[tauri::command]
+pub fn get_readiness_report() -> crate::permissions::ReadinessReport {
+    crate::permissions::build_readiness_report()
+}
+
+// Native OS Accessibility Tree Grounding & Actions Commands
+#[tauri::command]
+pub fn get_accessibility_tree(
+    max_depth: Option<usize>,
+    max_elements: Option<usize>,
+) -> crate::accessibility::AXTreeSnapshot {
+    crate::accessibility::get_accessibility_tree(max_depth, max_elements)
+}
+
+#[tauri::command]
+pub fn perform_accessibility_action(
+    element_index: usize,
+    action: Option<String>,
+) -> crate::accessibility::AXActionResult {
+    crate::accessibility::perform_accessibility_action(
+        element_index,
+        action.as_deref().unwrap_or("AXPress"),
+    )
+}
+
+// Skydive Real-Time Session State Machine Commands
+#[tauri::command]
+pub fn get_session_state() -> crate::session::SkydiveSessionState {
+    crate::session::get_session_state()
+}
+
+#[tauri::command]
+pub fn start_skydive_session(
+    app: tauri::AppHandle,
+    active_task: Option<String>,
+    execution_mode: Option<crate::session::ExecutionMode>,
+    speed_mode: Option<crate::session::SpeedMode>,
+    user_override_enabled: Option<bool>,
+) -> crate::session::SkydiveSessionState {
+    crate::session::start_session(
+        Some(&app),
+        active_task,
+        execution_mode,
+        speed_mode,
+        user_override_enabled,
+    )
+}
+
+#[tauri::command]
+pub fn pause_skydive_session(
+    app: tauri::AppHandle,
+    reason: Option<String>,
+) -> crate::session::SkydiveSessionState {
+    crate::session::pause_session(Some(&app), reason)
+}
+
+#[tauri::command]
+pub fn resume_skydive_session(
+    app: tauri::AppHandle,
+) -> Result<crate::session::SkydiveSessionState, String> {
+    crate::session::resume_session(Some(&app))
+}
+
+#[tauri::command]
+pub fn stop_skydive_session(
+    app: tauri::AppHandle,
+    halt: Option<bool>,
+    reason: Option<String>,
+) -> crate::session::SkydiveSessionState {
+    crate::session::stop_session(Some(&app), halt.unwrap_or(false), reason)
+}
+
+#[tauri::command]
+pub fn set_skydive_options(
+    app: tauri::AppHandle,
+    execution_mode: Option<crate::session::ExecutionMode>,
+    speed_mode: Option<crate::session::SpeedMode>,
+    user_override_enabled: Option<bool>,
+) -> crate::session::SkydiveSessionState {
+    crate::session::set_options(Some(&app), execution_mode, speed_mode, user_override_enabled)
+}
+
+#[tauri::command]
+pub fn issue_action_approval(action_digest: String) -> String {
+    crate::session::issue_action_approval(&action_digest)
+}
+
+// Ephemeral Live Screen Stream Commands
+#[tauri::command]
+pub fn list_capture_sources(app: tauri::AppHandle) -> Vec<crate::capture::CaptureSource> {
+    crate::capture::list_capture_sources(Some(&app))
+}
+
+#[tauri::command]
+pub fn start_screen_stream(
+    app: tauri::AppHandle,
+    fps: Option<f32>,
+    max_frames: Option<usize>,
+    diff_threshold: Option<f32>,
+) -> crate::capture::ScreenStreamStatus {
+    crate::capture::start_screen_stream(Some(app), fps, max_frames, diff_threshold)
+}
+
+#[tauri::command]
+pub fn stop_screen_stream() -> crate::capture::ScreenStreamStatus {
+    crate::capture::stop_screen_stream()
+}
+
+#[tauri::command]
+pub fn get_screen_stream_status() -> crate::capture::ScreenStreamStatus {
+    crate::capture::get_screen_stream_status()
+}
+
+#[tauri::command]
+pub fn get_latest_frame() -> Option<crate::capture::EphemeralFrame> {
+    crate::capture::get_latest_frame()
 }
 
 // System One Decision Engine Commands (Native Rust Backend)
@@ -601,23 +867,25 @@ pub fn get_registered_hotkeys() -> Result<Vec<crate::tools::voice::GlobalHotkeyS
 #[tauri::command]
 pub fn register_global_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<bool, String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    if let Ok(shortcut) = hotkey.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-        let _ = app.global_shortcut().register(shortcut);
-        Ok(true)
-    } else {
-        Err(format!("Invalid shortcut format: {}", hotkey))
-    }
+    let shortcut = hotkey
+        .parse::<tauri_plugin_global_shortcut::Shortcut>()
+        .map_err(|e| format!("Invalid shortcut format '{}': {}", hotkey, e))?;
+    app.global_shortcut()
+        .register(shortcut)
+        .map_err(|e| format!("Failed to register global hotkey '{}': {}", hotkey, e))?;
+    Ok(true)
 }
 
 #[tauri::command]
 pub fn unregister_global_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<bool, String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    if let Ok(shortcut) = hotkey.parse::<tauri_plugin_global_shortcut::Shortcut>() {
-        let _ = app.global_shortcut().unregister(shortcut);
-        Ok(true)
-    } else {
-        Err(format!("Invalid shortcut format: {}", hotkey))
-    }
+    let shortcut = hotkey
+        .parse::<tauri_plugin_global_shortcut::Shortcut>()
+        .map_err(|e| format!("Invalid shortcut format '{}': {}", hotkey, e))?;
+    app.global_shortcut()
+        .unregister(shortcut)
+        .map_err(|e| format!("Failed to unregister global hotkey '{}': {}", hotkey, e))?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -730,5 +998,45 @@ pub fn get_active_window_context() -> Result<crate::tools::WindowContextInfo, St
 #[tauri::command]
 pub fn get_hardware_telemetry() -> Result<crate::tools::HardwareTelemetryInfo, String> {
     crate::tools::get_hardware_telemetry()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_capture_screen_path_allows_temp_and_blocks_outside() {
+        let temp_dir = std::env::temp_dir();
+        let allowed = vec![temp_dir.clone()];
+
+        let ok_path = temp_dir.join("aeio_capture_test_allowed.png");
+        let validated = validate_capture_screen_path(ok_path.to_str().unwrap(), &allowed);
+        assert!(validated.is_ok());
+
+        let outside = validate_capture_screen_path("/etc/aeio_capture_test.png", &allowed);
+        assert!(outside.is_err());
+
+        let traversal = validate_capture_screen_path(
+            &format!("{}/../outside.png", temp_dir.display()),
+            &allowed,
+        );
+        assert!(traversal.is_err());
+
+        let non_png = validate_capture_screen_path(
+            temp_dir.join("aeio_capture_test.txt").to_str().unwrap(),
+            &allowed,
+        );
+        assert!(non_png.is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = temp_dir.join(format!("aeio_dangling_link_{}.png", std::process::id()));
+            let _ = std::fs::remove_file(&link_path);
+            let _ = std::os::unix::fs::symlink("/etc/aeio_nonexistent_symlink_target.png", &link_path);
+            let res = validate_capture_screen_path(link_path.to_str().unwrap(), &allowed);
+            let _ = std::fs::remove_file(&link_path);
+            assert!(res.is_err());
+        }
+    }
 }
 

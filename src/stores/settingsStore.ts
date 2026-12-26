@@ -6,6 +6,12 @@ import {
   removeFromAllowlistIpc,
 } from '../lib/safety/allowlist';
 import { ControlOverlayState } from '../lib/types/actionIntent';
+import { resetKillSwitch } from '../lib/safety/killSwitch';
+import {
+  showControlOverlay,
+  hideControlOverlay,
+  updateControlOverlay,
+} from '../lib/safety/overlay';
 import { McpServerConfig } from '../lib/mcp/types';
 import { globalMcpManager } from '../lib/mcp/mcpClient';
 import { registerGlobalHotkey } from '../lib/ipc';
@@ -288,24 +294,20 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
   resetKillSwitchAction: async () => {
     set({ killSwitchTripped: false, killSwitchReason: null });
-    const { resetKillSwitch } = await import('../lib/safety/killSwitch');
     await resetKillSwitch();
   },
   overlayState: null,
   setOverlayState: (state) => set({ overlayState: state }),
   showOverlayAction: async (targetAppName, targetAppBundleId, declaredIntent, currentStep = 1, totalSteps = 1) => {
-    const { showControlOverlay } = await import('../lib/safety/overlay');
     const state = await showControlOverlay(targetAppName, targetAppBundleId, declaredIntent, currentStep, totalSteps);
     set({ overlayState: state });
     return state;
   },
   hideOverlayAction: async () => {
-    const { hideControlOverlay } = await import('../lib/safety/overlay');
     const state = await hideControlOverlay();
     set({ overlayState: state });
   },
   updateOverlayAction: async (updates) => {
-    const { updateControlOverlay } = await import('../lib/safety/overlay');
     const state = await updateControlOverlay(updates);
     set({ overlayState: state });
     return state;

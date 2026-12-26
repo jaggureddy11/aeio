@@ -43,7 +43,7 @@ export async function generateAgentPlan(
     ? `Available Tools:\n${JSON.stringify(payload.availableTools, null, 2)}`
     : 'No explicit tools passed. Use standard desktop tool actions (browse_page, run_shell_command, read_file, write_file, open_app).';
 
-  const systemPrompt = `You are Aeio (JAGGU), the world-class autonomous AI desktop orchestrator.
+  const systemPrompt = `You are Aeio, the world-class autonomous AI desktop orchestrator.
 Your objective is to generate an optimal, safe, step-by-step Execution Plan to accomplish the user's desktop goal completely.
 
 ${toolsPrompt}
@@ -133,7 +133,7 @@ export async function generateAgentStep(
     ? `Execution History so far:\n${JSON.stringify(payload.stepsHistory, null, 2)}`
     : 'No steps taken yet. This is step 1.';
 
-  const systemPrompt = `You are Aeio (JAGGU), an autonomous AI agent executing a user desktop goal.
+  const systemPrompt = `You are Aeio, an autonomous AI agent executing a user desktop goal.
 Decide on the SINGLE NEXT ACTION to make real progress toward completing the goal.
 
 ${toolsPrompt}

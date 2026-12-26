@@ -144,17 +144,20 @@ describe('AutonomousTaskRunner Loop', () => {
       });
 
     const planCreatedSpy = vi.fn();
+    const onApprovalRequest = vi.fn().mockResolvedValue({ approved: true });
     const task = await runner.runTask('Write files', {
       onPlanCreated: planCreatedSpy,
+      onApprovalRequest,
     });
 
     expect(planCreatedSpy).toHaveBeenCalledTimes(1);
+    expect(onApprovalRequest).toHaveBeenCalledTimes(1);
     expect(task.plan).toBeDefined();
     expect(task.plan?.status).toBe('completed');
     expect(task.plan?.steps.length).toBe(1);
     expect(task.plan?.steps[0].toolName).toBe('write_file');
     expect(task.plan?.steps[0].status).toBe('completed');
-    expect(task.plan?.steps[0].isDestructive).toBe(false);
+    expect(task.plan?.steps[0].isDestructive).toBe(true);
     expect(task.plan?.summary).toBe('File written.');
   });
 

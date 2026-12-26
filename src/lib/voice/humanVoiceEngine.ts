@@ -355,7 +355,7 @@ export class HumanVoiceEngine {
     const speed = options?.speed || this.settings.speed;
 
     // 1. Try Voicebox (Local ElevenLabs Alternative)
-    if (provider === 'voicebox' || (this.settings.autoDetectLocal && !this.isSpeaking)) {
+    if (provider === 'voicebox' || this.settings.autoDetectLocal) {
       const isAvailable = await this.probeVoicebox();
       if (isAvailable) {
         try {
@@ -553,10 +553,10 @@ export class HumanVoiceEngine {
         audio.play().catch(() => {
           URL.revokeObjectURL(url);
           this.currentAudioElement = null;
-          resolve(true);
+          resolve(false);
         });
       } catch {
-        resolve(true);
+        resolve(false);
       }
     });
   }

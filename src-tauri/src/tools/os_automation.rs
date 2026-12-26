@@ -61,13 +61,7 @@ pub fn set_system_volume(level: u8) -> Result<AutomationResult, String> {
 
     #[cfg(target_os = "windows")]
     {
-        // PowerShell script to adjust master audio endpoint via nircmd or WScript/AudioEndpoint
-        let ps_script = format!(
-            "$wsh = New-Object -ComObject WScript.Shell; \
-             [Audio]::SetVolume({}) 2>$null",
-            target_level
-        );
-        // Fallback or virtual key step adjustment if COM endpoint is not registered
+        // Virtual key step adjustment via WScript.Shell
         let fallback_script = format!(
             "$vol = [math]::Round({} / 2); \
              $w = New-Object -ComObject Wscript.Shell; \
@@ -185,7 +179,11 @@ pub fn set_system_mute(mute: bool) -> Result<AutomationResult, String> {
 
         Ok(AutomationResult {
             success: true,
-            message: if mute { "System mute toggled".to_string() } else { "System mute toggled".to_string() },
+            message: if mute {
+                "System mute requested (toggled)".to_string()
+            } else {
+                "System unmute requested (toggled)".to_string()
+            },
             action_type: "set_mute".to_string(),
             payload: Some(mute.to_string()),
         })
@@ -429,7 +427,14 @@ pub fn search_web_platform(query: &str, platform: &str, app: Option<&str>) -> Re
         }
         "twitter" | "x" => "https://x.com".to_string(),
         "reddit" => "https://www.reddit.com".to_string(),
-        "url" => clean_query.to_string(),
+        "url" => {
+            let lower_url = clean_query.to_ascii_lowercase();
+            if lower_url.starts_with("http://") || lower_url.starts_with("https://") {
+                clean_query.to_string()
+            } else {
+                return Err("URL platform only allows http:// or https:// URLs".to_string());
+            }
+        }
         _ => {
             if clean_query.starts_with("http://") || clean_query.starts_with("https://") {
                 clean_query.to_string()
@@ -483,17 +488,123 @@ pub fn decode_html_entities(input: &str) -> String {
         .replace("&ndash;", "–")
 }
 
+/// Finds `needle` (must be ASCII) in `haystack` case-insensitively without allocating
+/// or shifting UTF-8 byte offsets. Guaranteed safe for arbitrary Unicode strings.
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    if n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len())
+        .position(|w| w.iter().zip(n.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+}
+
+/// Validates that a URL uses http/https and does not target localhost, loopback,
+/// link-local metadata, or private RFC1918/ULA network ranges (SSRF guard).
+pub fn validate_public_url(raw_url: &str) -> Result<(), String> {
+    let clean_url = raw_url.trim();
+    let after_scheme = if clean_url.len() >= 7 && clean_url[..7].eq_ignore_ascii_case("http://") {
+        &clean_url[7..]
+    } else if clean_url.len() >= 8 && clean_url[..8].eq_ignore_ascii_case("https://") {
+        &clean_url[8..]
+    } else {
+        return Err("URL must start with http:// or https://".to_string());
+    };
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() {
+        return Err("URL host cannot be empty".to_string());
+    }
+
+    // Strip optional userinfo (e.g. user:pass@host)
+    let host_port = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority);
+
+    let host_raw = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[1..end],
+            None => return Err("Malformed IPv6 host in URL".to_string()),
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+
+    let host = host_raw.trim().trim_end_matches('.').to_lowercase();
+    if host.is_empty() {
+        return Err("URL host cannot be empty".to_string());
+    }
+
+    if host == "localhost" || host.ends_with(".localhost") || host == "localhost.localdomain" {
+        return Err(format!("Blocked URL targeting local host: {}", host));
+    }
+
+    // Check IPv6 literal
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        if let Some(mapped) = v6.to_ipv4_mapped() {
+            if is_blocked_ipv4(mapped) {
+                return Err(format!("Blocked URL targeting private/local IPv4-mapped address: {}", host));
+            }
+        }
+        let seg0 = v6.segments()[0];
+        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+        if v6.is_loopback() || v6.is_unspecified() || is_ula || is_link_local {
+            return Err(format!("Blocked URL targeting private/local IPv6 address: {}", host));
+        }
+        return Ok(());
+    }
+
+    // Check standard IPv4 literal
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        if is_blocked_ipv4(v4) {
+            return Err(format!("Blocked URL targeting private/local IPv4 address: {}", host));
+        }
+        return Ok(());
+    }
+
+    // Reject obfuscated single-integer, hex, or octal IPv4 forms (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+    if host.chars().all(|c| c.is_ascii_digit())
+        || host.starts_with("0x")
+        || (host.split('.').count() == 4
+            && host.split('.').all(|part| {
+                !part.is_empty()
+                    && (part.chars().all(|c| c.is_ascii_digit()) || part.starts_with("0x"))
+            }))
+    {
+        return Err(format!("Blocked obfuscated IP literal host: {}", host));
+    }
+
+    Ok(())
+}
+
+fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback() // 127.0.0.0/8
+        || ip.is_unspecified() // 0.0.0.0
+        || ip.is_private() // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+        || ip.is_link_local() // 169.254.0.0/16
+        || ip.is_broadcast()
+        || octets[0] == 0
+}
+
 /// Parses HTML into a clean, LLM-ready markdown/text document with title extracted
 /// and script/style/svg/nav boilerplate stripped.
 pub fn extract_clean_text_from_html(html: &str) -> (String, String) {
-    let lower_html = html.to_lowercase();
-
-    // 1. Extract title
+    // 1. Extract title (using byte-safe ASCII case-insensitive search to avoid Unicode index panics)
     let mut title = String::new();
-    if let Some(start_t) = lower_html.find("<title") {
-        if let Some(open_end) = lower_html[start_t..].find('>') {
+    if let Some(start_t) = find_ascii_case_insensitive(html, "<title") {
+        if let Some(open_end) = html[start_t..].find('>') {
             let title_content_start = start_t + open_end + 1;
-            if let Some(close_t) = lower_html[title_content_start..].find("</title>") {
+            if let Some(close_t) = find_ascii_case_insensitive(&html[title_content_start..], "</title>") {
                 let raw_title = &html[title_content_start..title_content_start + close_t];
                 title = decode_html_entities(raw_title).trim().to_string();
             }
@@ -506,8 +617,8 @@ pub fn extract_clean_text_from_html(html: &str) -> (String, String) {
     for tag in strip_tags {
         let open_pattern = format!("<{}", tag);
         let close_pattern = format!("</{}>", tag);
-        while let Some(start_idx) = cleaned.to_lowercase().find(&open_pattern) {
-            if let Some(end_offset) = cleaned.to_lowercase()[start_idx..].find(&close_pattern) {
+        while let Some(start_idx) = find_ascii_case_insensitive(&cleaned, &open_pattern) {
+            if let Some(end_offset) = find_ascii_case_insensitive(&cleaned[start_idx..], &close_pattern) {
                 let end_idx = start_idx + end_offset + close_pattern.len();
                 cleaned.replace_range(start_idx..end_idx, " ");
             } else if let Some(tag_end) = cleaned[start_idx..].find('>') {
@@ -584,15 +695,19 @@ pub fn extract_clean_text_from_html(html: &str) -> (String, String) {
 /// Reads and extracts clean LLM-ready markdown / text content from a web URL.
 pub fn read_url_content(url: &str, max_chars: Option<usize>) -> Result<UrlContentResult, String> {
     let clean_url = url.trim();
-    if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
-        return Err("URL must start with http:// or https://".to_string());
-    }
+    validate_public_url(clean_url)?;
 
     let budget = max_chars.unwrap_or(15_000).clamp(500, 100_000);
 
     let output = Command::new("curl")
         .args([
             "-sSL",
+            "--max-redirs",
+            "0",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
             "-A",
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
             "--max-time",
@@ -683,6 +798,9 @@ pub fn lock_screen() -> Result<AutomationResult, String> {
 /// Injects text directly into whichever desktop application currently has focus.
 /// Sets text to system clipboard and issues a simulated paste shortcut (Cmd+V on Mac, Ctrl+V on Windows/Linux).
 pub fn inject_text_to_active_app(text: &str) -> Result<AutomationResult, String> {
+    if crate::safety::kill_switch::is_halt_active() {
+        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
+    }
     crate::tools::clipboard::write_clipboard(text)
         .map_err(|e| format!("Failed to write to clipboard for text injection: {}", e))?;
 
@@ -718,6 +836,11 @@ pub fn inject_text_to_active_app(text: &str) -> Result<AutomationResult, String>
 /// Captures the currently highlighted text from whichever desktop application currently has focus.
 /// Issues a simulated copy shortcut (Cmd+C on Mac, Ctrl+C on Windows/Linux) and reads the clipboard.
 pub fn capture_selected_text_from_active_app() -> Result<String, String> {
+    if crate::safety::kill_switch::is_halt_active() {
+        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
+    }
+    crate::session::ensure_session_can_act()?;
+
     #[cfg(all(target_os = "macos", not(test)))]
     {
         let script = r#"tell application "System Events" to keystroke "c" using command down"#;
@@ -744,6 +867,9 @@ pub fn capture_selected_text_from_active_app() -> Result<String, String> {
 
 /// Simulates a keyboard stroke for common navigation and control keys (Enter, Esc, Tab, Space, Arrows, etc.)
 pub fn simulate_key_press(key: &str) -> Result<AutomationResult, String> {
+    if crate::safety::kill_switch::is_halt_active() {
+        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
+    }
     let clean_key = key.trim().to_lowercase();
     #[cfg(all(target_os = "macos", not(test)))]
     {
@@ -855,6 +981,9 @@ pub fn simulate_key_press(key: &str) -> Result<AutomationResult, String> {
 
 /// Simulates scrolling (up, down, left, right)
 pub fn simulate_scroll(direction: &str, amount: u32) -> Result<AutomationResult, String> {
+    if crate::safety::kill_switch::is_halt_active() {
+        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
+    }
     let dir = direction.to_lowercase();
     let steps = amount.clamp(1, 50);
     #[cfg(all(target_os = "macos", not(test)))]
@@ -908,6 +1037,9 @@ pub fn simulate_scroll(direction: &str, amount: u32) -> Result<AutomationResult,
 
 /// Launches a desktop application by name or opens common web services
 pub fn open_app(name: &str) -> Result<AutomationResult, String> {
+    if crate::safety::kill_switch::is_halt_active() {
+        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
+    }
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("App name cannot be empty".to_string());
@@ -1317,6 +1449,9 @@ pub fn list_running_apps() -> Result<Vec<String>, String> {
 
 /// Brings a specific application to the foreground / focus.
 pub fn focus_app(name: &str) -> Result<AutomationResult, String> {
+    if crate::safety::kill_switch::is_halt_active() {
+        return Err("Action refused: Emergency Kill Switch is currently tripped.".to_string());
+    }
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("App name cannot be empty".to_string());
@@ -1437,11 +1572,21 @@ pub fn get_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Captures a screen frame and returns the path, base64 payload, and display pixel dimensions.
+/// Captures a screen frame and returns an ephemeral base64 payload and display pixel dimensions.
+/// The temporary capture file is deleted immediately after reading so no PNGs leak to disk.
 pub fn capture_screen_data() -> Result<ScreenData, String> {
     use base64::Engine;
+    struct CleanupGuard(std::path::PathBuf);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     let temp_dir = std::env::temp_dir().join("aeio_vision");
     let file_path = temp_dir.join(format!("screen_{}.png", uuid::Uuid::new_v4()));
+    let _cleanup = CleanupGuard(file_path.clone());
+
     let captured_path = crate::safety::capture_native_screenshot(&file_path)?;
     let bytes = std::fs::read(&captured_path)
         .map_err(|e| format!("Failed to read screenshot bytes: {}", e))?;
@@ -1450,7 +1595,7 @@ pub fn capture_screen_data() -> Result<ScreenData, String> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
 
     Ok(ScreenData {
-        file_path: captured_path.to_string_lossy().to_string(),
+        file_path: String::new(),
         base64: format!("data:image/png;base64,{}", b64),
         width,
         height,
@@ -1516,9 +1661,10 @@ pub fn search_local_files(query: &str, limit: Option<usize>) -> Result<Vec<FileS
 
     #[cfg(target_os = "windows")]
     {
+        let escaped_query = trimmed.replace('\'', "''");
         let ps_cmd = format!(
             "Get-ChildItem -Path $env:USERPROFILE -Filter '*{0}*' -Recurse -ErrorAction SilentlyContinue | Select-Object -First {1} | ForEach-Object {{ $_.FullName + '|||' + $_.PSIsContainer }}",
-            trimmed, max_results
+            escaped_query, max_results
         );
         let output = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
@@ -1658,6 +1804,7 @@ pub struct WindowBounds {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowContextInfo {
     pub app_name: String,
+    pub bundle_id: Option<String>,
     pub window_title: String,
     pub pid: Option<u32>,
     pub bounds: Option<WindowBounds>,
@@ -1672,6 +1819,11 @@ tell application "System Events"
     set frontApp to first application process whose frontmost is true
     set frontAppName to name of frontApp
     set appPid to unix id of frontApp
+    set bundleId to ""
+    try
+        set bundleId to bundle identifier of frontApp
+        if bundleId is missing value then set bundleId to ""
+    end try
     set winTitle to ""
     set winPos to {0, 0}
     set winSize to {0, 0}
@@ -1684,7 +1836,7 @@ tell application "System Events"
             end if
         end tell
     end try
-    return frontAppName & "|||" & appPid & "|||" & winTitle & "|||" & (item 1 of winPos) & "," & (item 2 of winPos) & "|||" & (item 1 of winSize) & "," & (item 2 of winSize)
+    return frontAppName & "|||" & appPid & "|||" & winTitle & "|||" & (item 1 of winPos) & "," & (item 2 of winPos) & "|||" & (item 1 of winSize) & "," & (item 2 of winSize) & "|||" & bundleId
 end tell
 "#;
 
@@ -1705,6 +1857,10 @@ end tell
         let app_name = parts.first().unwrap_or(&"Unknown").trim().to_string();
         let pid = parts.get(1).and_then(|p| p.trim().parse::<u32>().ok());
         let window_title = parts.get(2).unwrap_or(&"").trim().to_string();
+        let bundle_id = parts
+            .get(5)
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty());
 
         let bounds = if let (Some(pos_str), Some(size_str)) = (parts.get(3), parts.get(4)) {
             let pos_coords: Vec<i32> = pos_str
@@ -1732,6 +1888,7 @@ end tell
 
         Ok(WindowContextInfo {
             app_name,
+            bundle_id,
             window_title,
             pid,
             bounds,
@@ -1754,17 +1911,17 @@ Add-Type @"
   }
 "@
 $hwnd = [WinContext]::GetForegroundWindow()
-$pid = 0
-[WinContext]::GetWindowThreadProcessId($hwnd, [ref]$pid) | Out-Null
+$procId = 0
+[WinContext]::GetWindowThreadProcessId($hwnd, [ref]$procId) | Out-Null
 $sb = New-Object System.Text.StringBuilder 256
 [WinContext]::GetWindowText($hwnd, $sb, 256) | Out-Null
-$proc = Get-Process -Id $pid -ErrorAction SilentlyContinue
+$proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
 $name = if ($proc) { $proc.ProcessName } else { "Unknown" }
 $rect = New-Object WinContext+RECT
 [WinContext]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
 $w = [Math]::Max(0, $rect.Right - $rect.Left)
 $h = [Math]::Max(0, $rect.Bottom - $rect.Top)
-Write-Output "$name|||$pid|||$($sb.ToString())|||$($rect.Left),$($rect.Top)|||$w,$h"
+Write-Output "$name|||$procId|||$($sb.ToString())|||$($rect.Left),$($rect.Top)|||$w,$h"
 "##;
 
         let output = Command::new("powershell")
@@ -1798,6 +1955,7 @@ Write-Output "$name|||$pid|||$($sb.ToString())|||$($rect.Left),$($rect.Top)|||$w
 
         Ok(WindowContextInfo {
             app_name,
+            bundle_id: None,
             window_title,
             pid,
             bounds,
@@ -1808,6 +1966,7 @@ Write-Output "$name|||$pid|||$($sb.ToString())|||$($rect.Left),$($rect.Top)|||$w
     {
         Ok(WindowContextInfo {
             app_name: "Desktop".to_string(),
+            bundle_id: None,
             window_title: "Active Window".to_string(),
             pid: None,
             bounds: None,
@@ -2170,6 +2329,50 @@ mod tests {
 
         let bad_scheme2 = read_url_content("ftp://ftp.example.com", None);
         assert!(bad_scheme2.is_err());
+    }
+
+    #[test]
+    fn test_ssrf_guard_blocks_local_and_private_hosts() {
+        for blocked in [
+            "http://localhost/admin",
+            "http://LOCALHOST:8080/",
+            "http://127.0.0.1:11434/api/tags",
+            "http://127.4.5.6/",
+            "http://[::1]/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://172.16.0.5/",
+            "http://192.168.1.1/",
+            "http://0.0.0.0/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "file:///etc/passwd",
+            "gopher://example.com/",
+        ] {
+            let res = validate_public_url(blocked);
+            assert!(res.is_err(), "expected SSRF guard to block {}", blocked);
+        }
+
+        assert!(validate_public_url("https://example.com/article").is_ok());
+        assert!(validate_public_url("https://docs.rs/tauri/latest/tauri/").is_ok());
+    }
+
+    #[test]
+    fn test_extract_clean_text_handles_unicode_case_expansion() {
+        // Turkish dotted capital I (İ) expands to 2 code points (3 bytes) under .to_lowercase(),
+        // which previously caused byte-index panics when slicing the original string.
+        let html = "<html><head><title>İstanbul Guide</title></head><body><SCRIPT>bad()</SCRIPT><p>İİİİ Hello 🌍</p></body></html>";
+        let (title, content) = extract_clean_text_from_html(html);
+        assert_eq!(title, "İstanbul Guide");
+        assert!(content.contains("Hello 🌍"));
+        assert!(!content.contains("bad()"));
+    }
+
+    #[test]
+    fn test_search_web_platform_url_scheme_restriction() {
+        assert!(search_web_platform("file:///etc/passwd", "url", None).is_err());
+        assert!(search_web_platform("javascript:alert(1)", "url", None).is_err());
+        assert!(search_web_platform("ftp://example.com", "url", None).is_err());
     }
 }
 

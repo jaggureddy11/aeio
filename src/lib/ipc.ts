@@ -779,7 +779,7 @@ export async function readUrlContent(url: string, max_chars?: number): Promise<U
     throw new Error('URL cannot be empty');
   }
   const clampedBudget = max_chars ? Math.max(500, Math.min(100000, max_chars)) : 15000;
-  return invoke<UrlContentResult>('read_url_content', { url: cleanUrl, max_chars: clampedBudget });
+  return invoke<UrlContentResult>('read_url_content', { url: cleanUrl, maxChars: clampedBudget });
 }
 
 export interface RewriteSelectionResult {
@@ -1129,5 +1129,246 @@ export async function toggleMainWindow(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// ============================================================================
+// Skydive Real-Time Runtime IPC (Permissions, Session, Live Stream, Overlays)
+// ============================================================================
+
+export interface PermissionStatus {
+  screen_recording: boolean;
+  accessibility: boolean;
+  microphone: boolean;
+  platform: string;
+  note?: string;
+}
+
+export interface SkydiveSessionStateIPC {
+  mode: 'idle' | 'running' | 'paused' | 'halted';
+  execution_mode: 'do' | 'guide';
+  speed_mode: 'default' | 'fastest';
+  pause_reason?: string | null;
+  halt_reason?: string | null;
+  active_task?: string | null;
+  step_count: number;
+  started_at_ms?: number | null;
+  user_override_enabled: boolean;
+  secure_input_detected: boolean;
+}
+
+export interface CaptureSourceIPC {
+  id: string;
+  name: string;
+  kind: string;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
+export interface ScreenStreamStatusIPC {
+  running: boolean;
+  fps: number;
+  max_frames: number;
+  diff_threshold: number;
+  latest_seq: number;
+  frames_captured: number;
+  frames_skipped_unchanged: number;
+  buffered_frames: number;
+}
+
+export interface EphemeralFrameIPC {
+  seq: number;
+  timestamp_ms: number;
+  width: number;
+  height: number;
+  hash: string;
+  changed: boolean;
+  base64: string;
+  mime: string;
+}
+
+export async function getPermissionStatus(): Promise<PermissionStatus> {
+  if (!isTauri()) {
+    return {
+      screen_recording: false,
+      accessibility: false,
+      microphone: false,
+      platform: 'web',
+      note: 'Native OS permissions require the Aeio desktop app.',
+    };
+  }
+  return invoke<PermissionStatus>('check_permissions');
+}
+
+export async function requestPermission(
+  kind: 'screen_recording' | 'accessibility' | 'microphone'
+): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('request_permission', { kind });
+}
+
+export async function getSessionState(): Promise<SkydiveSessionStateIPC> {
+  if (!isTauri()) {
+    return {
+      mode: 'idle',
+      execution_mode: 'do',
+      speed_mode: 'default',
+      step_count: 0,
+      user_override_enabled: true,
+      secure_input_detected: false,
+    };
+  }
+  return invoke<SkydiveSessionStateIPC>('get_session_state');
+}
+
+export async function listCaptureSources(): Promise<CaptureSourceIPC[]> {
+  if (!isTauri()) return [];
+  return invoke<CaptureSourceIPC[]>('list_capture_sources');
+}
+
+export async function startScreenStream(
+  fps = 2,
+  maxFrames = 6,
+  diffThreshold = 0.015
+): Promise<ScreenStreamStatusIPC> {
+  return invoke<ScreenStreamStatusIPC>('start_screen_stream', {
+    fps,
+    maxFrames,
+    diffThreshold,
+  });
+}
+
+export async function stopScreenStream(): Promise<ScreenStreamStatusIPC> {
+  return invoke<ScreenStreamStatusIPC>('stop_screen_stream');
+}
+
+export async function getScreenStreamStatus(): Promise<ScreenStreamStatusIPC> {
+  if (!isTauri()) {
+    return {
+      running: false,
+      fps: 2,
+      max_frames: 6,
+      diff_threshold: 0.015,
+      latest_seq: 0,
+      frames_captured: 0,
+      frames_skipped_unchanged: 0,
+      buffered_frames: 0,
+    };
+  }
+  return invoke<ScreenStreamStatusIPC>('get_screen_stream_status');
+}
+
+export async function getLatestFrame(): Promise<EphemeralFrameIPC | null> {
+  if (!isTauri()) return null;
+  return invoke<EphemeralFrameIPC | null>('get_latest_frame');
+}
+
+export async function pruneAuditReceipts(maxKeep = 100): Promise<number> {
+  if (!isTauri()) return 0;
+  return invoke<number>('prune_audit_receipts', { maxKeep });
+}
+
+export async function issueActionApproval(actionDigest: string): Promise<string> {
+  if (!isTauri()) return `web-nonce-${Date.now()}`;
+  return invoke<string>('issue_action_approval', { actionDigest });
+}
+
+// ============================================================================
+// Native OS Accessibility Tree Grounding (AXUIElement / Background AXPress)
+// ============================================================================
+
+export interface AXElementInfo {
+  index: number;
+  role: string;
+  title?: string | null;
+  description?: string | null;
+  value?: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  actions: string[];
+  focused: boolean;
+}
+
+export interface AXTreeSnapshot {
+  app_name: string;
+  bundle_id?: string | null;
+  pid?: number | null;
+  elements: AXElementInfo[];
+  truncated: boolean;
+  platform: string;
+  error?: string | null;
+}
+
+export interface AXActionResult {
+  success: boolean;
+  action: string;
+  element_index: number;
+  message: string;
+}
+
+export async function getAccessibilityTree(
+  maxDepth = 6,
+  maxElements = 150
+): Promise<AXTreeSnapshot> {
+  if (!isTauri()) {
+    return {
+      app_name: 'Browser',
+      elements: [],
+      truncated: false,
+      platform: 'web',
+      error: 'Native accessibility tree requires the Aeio desktop app.',
+    };
+  }
+  return invoke<AXTreeSnapshot>('get_accessibility_tree', { maxDepth, maxElements });
+}
+
+export async function performAccessibilityAction(
+  elementIndex: number,
+  action = 'AXPress'
+): Promise<AXActionResult> {
+  if (!isTauri()) {
+    return {
+      success: false,
+      action,
+      element_index: elementIndex,
+      message: 'Native accessibility actions require the Aeio desktop app.',
+    };
+  }
+  return invoke<AXActionResult>('perform_accessibility_action', { elementIndex, action });
+}
+
+// ============================================================================
+// Offline Readiness Self-Check (Freefall / DeskDive Pattern)
+// ============================================================================
+
+export interface ReadinessCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface ReadinessReport {
+  ready: boolean;
+  platform: string;
+  checks: ReadinessCheck[];
+  problems: string[];
+  generated_at_ms: number;
+}
+
+export async function getReadinessReport(): Promise<ReadinessReport> {
+  if (!isTauri()) {
+    return {
+      ready: false,
+      platform: 'web',
+      checks: [
+        { name: 'desktop_runtime', ok: false, detail: 'Running in browser preview mode.' },
+      ],
+      problems: ['Launch the native desktop app (`npm run tauri dev`) for full OS control.'],
+      generated_at_ms: Date.now(),
+    };
+  }
+  return invoke<ReadinessReport>('get_readiness_report');
 }
 

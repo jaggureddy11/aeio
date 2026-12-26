@@ -3,20 +3,17 @@ use keyring::Entry;
 const SERVICE_NAME: &str = "com.aeio.assistant";
 
 fn get_aws_cli_credentials() -> Option<(String, String, Option<String>)> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let local_bin = if !home.is_empty() {
-        format!("{}/.local/bin/aws", home)
-    } else {
-        "/Users/apple/.local/bin/aws".to_string()
-    };
-    let candidates = [
-        "aws",
-        local_bin.as_str(),
-        "/usr/local/bin/aws",
-        "/opt/homebrew/bin/aws",
-    ];
+    let mut candidates: Vec<String> = vec!["aws".to_string()];
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            candidates.push(format!("{}/.local/bin/aws", trimmed));
+        }
+    }
+    candidates.push("/usr/local/bin/aws".to_string());
+    candidates.push("/opt/homebrew/bin/aws".to_string());
 
-    for bin in candidates {
+    for bin in &candidates {
         let output = std::process::Command::new(bin)
             .args(["configure", "export-credentials"])
             .output();

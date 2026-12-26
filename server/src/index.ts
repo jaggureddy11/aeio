@@ -1,5 +1,15 @@
-import { invokeBedrockConverse, BedrockCredentials } from './bedrock';
+import {
+  invokeBedrockConverse,
+  BedrockCredentials,
+  AVAILABLE_BACKEND_MODELS,
+  ALLOWED_BEDROCK_MODEL_IDS,
+} from './bedrock';
 import { generateAgentPlan, generateAgentStep } from './agentEndpoints';
+
+export { AVAILABLE_BACKEND_MODELS };
+
+const MAX_MESSAGES_LENGTH = 100;
+const MAX_GOAL_LENGTH = 4000;
 
 export interface RateLimiterBinding {
   limit: (options: { key: string }) => Promise<{ success: boolean }>;
@@ -80,33 +90,6 @@ export async function incrementRequestCount(env: Env, key: string, current: numb
   return next;
 }
 
-export const AVAILABLE_BACKEND_MODELS = [
-  {
-    id: 'amazon.nova-pro-v1:0',
-    name: 'Amazon Nova Pro',
-    provider: 'Amazon',
-    description: 'Flagship multimodal foundation model on AWS Bedrock with deep reasoning',
-  },
-  {
-    id: 'amazon.nova-lite-v1:0',
-    name: 'Amazon Nova Lite',
-    provider: 'Amazon',
-    description: 'High speed, cost-effective multimodal model for routine agent actions',
-  },
-  {
-    id: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
-    name: 'Claude 3.5 Sonnet v2',
-    provider: 'Anthropic',
-    description: 'Frontier reasoning and coding intelligence on AWS Bedrock',
-  },
-  {
-    id: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
-    name: 'Claude Sonnet 4.5',
-    provider: 'Anthropic',
-    description: 'Next-generation Claude Sonnet on AWS Bedrock',
-  },
-];
-
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -122,12 +105,12 @@ export default {
     // 2. Health & Status Check
     if (url.pathname === '/' || url.pathname === '/health') {
       const cap = parseInt(env.DAILY_MESSAGE_CAP || '30', 10);
-      const isBedrockConfigured = !!(env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) || !!env.AWS_REGION;
+      const isBedrockConfigured = !!(env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY);
       return new Response(
         JSON.stringify({
           status: 'ok',
           service: 'aeio-free-proxy',
-          version: '2.0.0',
+          version: '1.1.0',
           dailyCap: cap,
           backendProvider: isBedrockConfigured ? 'aws-bedrock' : 'anthropic-proxy',
           region: env.AWS_REGION || 'ap-southeast-2',
@@ -189,7 +172,19 @@ export default {
               }
             );
           }
-        } catch {}
+        } catch (err: unknown) {
+          console.error('RATE_LIMITER binding error:', err);
+          return new Response(
+            JSON.stringify({
+              error: 'rate_limiter_unavailable',
+              message: 'Rate limiting service is temporarily unavailable. Please try again shortly.',
+            }),
+            {
+              status: 503,
+              headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            }
+          );
+        }
       }
 
       const installationId = request.headers.get('X-Installation-Id')?.trim();
@@ -293,79 +288,180 @@ export default {
         );
       }
 
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return new Response(
+          JSON.stringify({ error: 'invalid_json', message: 'Request body must be a JSON object.' }),
+          {
+            status: 400,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          }
+        );
+      }
+
+      const rateLimitHeaders = (remaining: number): Record<string, string> => ({
+        'X-RateLimit-Limit': String(cap),
+        'X-RateLimit-Remaining': String(Math.max(0, remaining)),
+        'X-RateLimit-Reset': getResetTimestamp(),
+      });
+
+      const isInvalidModel = (model: unknown): boolean =>
+        model !== undefined && (typeof model !== 'string' || !ALLOWED_BEDROCK_MODEL_IDS.has(model));
+
       // === Route 1: Autonomous Agent Plan (/v1/agent/plan) ===
       if (url.pathname === '/v1/agent/plan') {
-        if (!body.goal || typeof body.goal !== 'string') {
+        if (!body.goal || typeof body.goal !== 'string' || body.goal.trim().length === 0) {
           return new Response(
-            JSON.stringify({ error: 'invalid_goal', message: 'Field "goal" string is required.' }),
+            JSON.stringify({ error: 'invalid_goal', message: 'Field "goal" must be a non-empty string.' }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
+        if (body.goal.length > MAX_GOAL_LENGTH) {
+          return new Response(
+            JSON.stringify({
+              error: 'goal_too_long',
+              message: `Field "goal" must not exceed ${MAX_GOAL_LENGTH} characters.`,
+            }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
+        if (isInvalidModel(body.model)) {
+          return new Response(
+            JSON.stringify({
+              error: 'invalid_model',
+              message: `Invalid model specified. Allowed models: ${Array.from(ALLOWED_BEDROCK_MODEL_IDS).join(', ')}`,
+            }),
             { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
           );
         }
 
-        if (hasBedrock) {
-          const creds: BedrockCredentials = {
-            accessKeyId: env.AWS_ACCESS_KEY_ID!,
-            secretAccessKey: env.AWS_SECRET_ACCESS_KEY!,
-            sessionToken: env.AWS_SESSION_TOKEN,
-            region: env.AWS_REGION || 'ap-southeast-2',
-          };
-          try {
-            const planResult = await generateAgentPlan(
-              body,
-              creds,
-              env.BEDROCK_MODEL || 'amazon.nova-pro-v1:0'
-            );
-            await incrementRequestCount(env, rateLimitKey, currentCount);
-            await incrementRequestCount(env, ipRateLimitKey, currentIpCount);
-            return new Response(JSON.stringify(planResult), {
-              status: 200,
-              headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-            });
-          } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err);
-            return new Response(JSON.stringify({ error: 'bedrock_error', message: msg }), {
-              status: 502,
-              headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-            });
-          }
+        if (!hasBedrock) {
+          return new Response(
+            JSON.stringify({
+              error: 'bedrock_unconfigured',
+              message: 'Agent endpoints require AWS Bedrock credentials (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY).',
+            }),
+            {
+              status: 503,
+              headers: {
+                ...corsHeaders,
+                'Content-Type': 'application/json',
+                ...rateLimitHeaders(cap - currentCount),
+              },
+            }
+          );
+        }
+
+        const creds: BedrockCredentials = {
+          accessKeyId: env.AWS_ACCESS_KEY_ID!,
+          secretAccessKey: env.AWS_SECRET_ACCESS_KEY!,
+          sessionToken: env.AWS_SESSION_TOKEN,
+          region: env.AWS_REGION || 'ap-southeast-2',
+        };
+        try {
+          const planResult = await generateAgentPlan(
+            body,
+            creds,
+            env.BEDROCK_MODEL || 'amazon.nova-pro-v1:0'
+          );
+          const newCount = await incrementRequestCount(env, rateLimitKey, currentCount);
+          await incrementRequestCount(env, ipRateLimitKey, currentIpCount);
+          return new Response(JSON.stringify(planResult), {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              'Content-Type': 'application/json',
+              ...rateLimitHeaders(cap - newCount),
+            },
+          });
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return new Response(JSON.stringify({ error: 'bedrock_error', message: msg }), {
+            status: 502,
+            headers: {
+              ...corsHeaders,
+              'Content-Type': 'application/json',
+              ...rateLimitHeaders(cap - currentCount),
+            },
+          });
         }
       }
 
       // === Route 2: Autonomous Agent Next Step (/v1/agent/step) ===
       if (url.pathname === '/v1/agent/step') {
-        if (!body.goal || typeof body.goal !== 'string') {
+        if (!body.goal || typeof body.goal !== 'string' || body.goal.trim().length === 0) {
           return new Response(
-            JSON.stringify({ error: 'invalid_goal', message: 'Field "goal" string is required.' }),
+            JSON.stringify({ error: 'invalid_goal', message: 'Field "goal" must be a non-empty string.' }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
+        if (body.goal.length > MAX_GOAL_LENGTH) {
+          return new Response(
+            JSON.stringify({
+              error: 'goal_too_long',
+              message: `Field "goal" must not exceed ${MAX_GOAL_LENGTH} characters.`,
+            }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
+        if (isInvalidModel(body.model)) {
+          return new Response(
+            JSON.stringify({
+              error: 'invalid_model',
+              message: `Invalid model specified. Allowed models: ${Array.from(ALLOWED_BEDROCK_MODEL_IDS).join(', ')}`,
+            }),
             { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
           );
         }
 
-        if (hasBedrock) {
-          const creds: BedrockCredentials = {
-            accessKeyId: env.AWS_ACCESS_KEY_ID!,
-            secretAccessKey: env.AWS_SECRET_ACCESS_KEY!,
-            sessionToken: env.AWS_SESSION_TOKEN,
-            region: env.AWS_REGION || 'ap-southeast-2',
-          };
-          try {
-            const stepResult = await generateAgentStep(
-              body,
-              creds,
-              env.BEDROCK_MODEL || 'amazon.nova-pro-v1:0'
-            );
-            await incrementRequestCount(env, rateLimitKey, currentCount);
-            await incrementRequestCount(env, ipRateLimitKey, currentIpCount);
-            return new Response(JSON.stringify(stepResult), {
-              status: 200,
-              headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-            });
-          } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err);
-            return new Response(JSON.stringify({ error: 'bedrock_error', message: msg }), {
-              status: 502,
-              headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-            });
-          }
+        if (!hasBedrock) {
+          return new Response(
+            JSON.stringify({
+              error: 'bedrock_unconfigured',
+              message: 'Agent endpoints require AWS Bedrock credentials (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY).',
+            }),
+            {
+              status: 503,
+              headers: {
+                ...corsHeaders,
+                'Content-Type': 'application/json',
+                ...rateLimitHeaders(cap - currentCount),
+              },
+            }
+          );
+        }
+
+        const creds: BedrockCredentials = {
+          accessKeyId: env.AWS_ACCESS_KEY_ID!,
+          secretAccessKey: env.AWS_SECRET_ACCESS_KEY!,
+          sessionToken: env.AWS_SESSION_TOKEN,
+          region: env.AWS_REGION || 'ap-southeast-2',
+        };
+        try {
+          const stepResult = await generateAgentStep(
+            body,
+            creds,
+            env.BEDROCK_MODEL || 'amazon.nova-pro-v1:0'
+          );
+          const newCount = await incrementRequestCount(env, rateLimitKey, currentCount);
+          await incrementRequestCount(env, ipRateLimitKey, currentIpCount);
+          return new Response(JSON.stringify(stepResult), {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              'Content-Type': 'application/json',
+              ...rateLimitHeaders(cap - newCount),
+            },
+          });
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return new Response(JSON.stringify({ error: 'bedrock_error', message: msg }), {
+            status: 502,
+            headers: {
+              ...corsHeaders,
+              'Content-Type': 'application/json',
+              ...rateLimitHeaders(cap - currentCount),
+            },
+          });
         }
       }
 
@@ -374,6 +470,24 @@ export default {
         if (!body.messages || !Array.isArray(body.messages) || body.messages.length === 0) {
           return new Response(
             JSON.stringify({ error: 'invalid_messages', message: 'Field "messages" array is required.' }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
+        if (body.messages.length > MAX_MESSAGES_LENGTH) {
+          return new Response(
+            JSON.stringify({
+              error: 'messages_too_many',
+              message: `Field "messages" must not exceed ${MAX_MESSAGES_LENGTH} items.`,
+            }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
+        if (isInvalidModel(body.model)) {
+          return new Response(
+            JSON.stringify({
+              error: 'invalid_model',
+              message: `Invalid model specified. Allowed models: ${Array.from(ALLOWED_BEDROCK_MODEL_IDS).join(', ')}`,
+            }),
             { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
           );
         }
@@ -436,7 +550,14 @@ export default {
                 error: 'upstream_provider_failure',
                 message: `AWS Bedrock error: ${msg}. Your quota was not charged.`,
               }),
-              { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+              {
+                status: 502,
+                headers: {
+                  ...corsHeaders,
+                  'Content-Type': 'application/json',
+                  ...rateLimitHeaders(cap - currentCount),
+                },
+              }
             );
           }
         }

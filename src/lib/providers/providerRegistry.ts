@@ -6,6 +6,7 @@ import { openAIProvider } from './openai';
 import { geminiProvider } from './gemini';
 import { aeioFreeProvider } from './aeioFree';
 import { bedrockProvider } from './bedrock';
+import { getApiKey } from '../ipc';
 import { LLMProviderType, useSettingsStore } from '../../stores/settingsStore';
 
 export const providers: Record<LLMProviderType, LLMProvider> = {
@@ -27,8 +28,6 @@ export function getActiveProvider(): LLMProvider {
   const activeType = useSettingsStore.getState().activeProvider;
   return getProvider(activeType);
 }
-
-import { getApiKey } from '../ipc';
 
 export async function chatWithActiveProvider(
   messages: ProviderMessage[],

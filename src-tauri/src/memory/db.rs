@@ -144,6 +144,13 @@ impl MemoryDb {
                 timestamp INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_chat_messages_timestamp ON chat_messages(timestamp);
+
+            CREATE TABLE IF NOT EXISTS computer_control_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                allowlist_json TEXT NOT NULL DEFAULT '[]',
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -883,6 +890,53 @@ impl MemoryDb {
         Ok(())
     }
 
+    // Computer Control Config Persistence
+    pub fn load_computer_control_config(&self) -> Result<Option<(bool, Vec<String>)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let row_res: Result<(i32, String), rusqlite::Error> = conn.query_row(
+            "SELECT enabled, allowlist_json FROM computer_control_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+
+        match row_res {
+            Ok((enabled_int, allowlist_json)) => {
+                let allowlist: Vec<String> = serde_json::from_str(&allowlist_json)
+                    .map_err(|e| format!("Failed to parse persisted computer control allowlist: {}", e))?;
+                Ok(Some((enabled_int != 0, allowlist)))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(format!("Failed to load computer control config: {}", e)),
+        }
+    }
+
+    pub fn save_computer_control_config(
+        &self,
+        enabled: bool,
+        allowlist: &[String],
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let allowlist_json = serde_json::to_string(allowlist)
+            .map_err(|e| format!("Failed to serialize computer control allowlist: {}", e))?;
+        let now = Utc::now().timestamp_millis();
+        let enabled_int = if enabled { 1 } else { 0 };
+
+        conn.execute(
+            r#"
+            INSERT INTO computer_control_config (id, enabled, allowlist_json, updated_at)
+            VALUES (1, ?1, ?2, ?3)
+            ON CONFLICT(id) DO UPDATE SET
+                enabled = excluded.enabled,
+                allowlist_json = excluded.allowlist_json,
+                updated_at = excluded.updated_at
+            "#,
+            params![enabled_int, allowlist_json, now],
+        )
+        .map_err(|e| format!("Failed to save computer control config: {}", e))?;
+
+        Ok(())
+    }
+
     // Export Memories (Non-negotiable Constraint: Plain JSON/Markdown Export, optional workspace filter)
     pub fn export_memories(&self, format: &str, workspace_id: Option<&str>) -> Result<String, String> {
         let all = self.list_memories(None, workspace_id)?;
@@ -1599,6 +1653,48 @@ mod tests {
         // 5. Verify the backdated memory is intact and still fully exportable
         let list = db.list_memories(None, Some("default")).expect("List failed");
         assert!(list.iter().any(|m| m.id == mem.id && m.created_at == five_years_ago));
+
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn test_computer_control_config_sqlite_roundtrip() {
+        let test_dir = std::env::temp_dir().join(format!("aeio_cc_cfg_test_{}", Uuid::new_v4()));
+        {
+            let db = MemoryDb::init(&test_dir).expect("Failed to initialize test db");
+            // Unset initially
+            assert_eq!(
+                db.load_computer_control_config().expect("load failed"),
+                None
+            );
+
+            // Save enabled + allowlist
+            let apps = vec![
+                "com.apple.calculator".to_string(),
+                "com.apple.textedit".to_string(),
+            ];
+            db.save_computer_control_config(true, &apps)
+                .expect("save failed");
+
+            let loaded = db
+                .load_computer_control_config()
+                .expect("reload failed")
+                .expect("expected persisted config");
+            assert_eq!(loaded, (true, apps));
+
+            // Overwrite with disabled + single app (verifies single-row CHECK(id = 1) upsert)
+            let updated_apps = vec!["com.apple.notes".to_string()];
+            db.save_computer_control_config(false, &updated_apps)
+                .expect("update save failed");
+        }
+
+        // Re-open database from disk to verify persistence across restarts
+        let reopened = MemoryDb::init(&test_dir).expect("Failed to reopen test db");
+        let persisted = reopened
+            .load_computer_control_config()
+            .expect("load after reopen failed")
+            .expect("expected persisted config after reopen");
+        assert_eq!(persisted, (false, vec!["com.apple.notes".to_string()]));
 
         let _ = fs::remove_dir_all(test_dir);
     }

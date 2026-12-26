@@ -14,7 +14,7 @@ fn main() {
 
 
     #[cfg(target_os = "macos")]
-    {
+    if std::env::var("PROFILE").as_deref() == Ok("debug") {
         let info_plist = Path::new("Info.plist");
         if info_plist.exists() {
             let abs_path = std::fs::canonicalize(info_plist).unwrap();

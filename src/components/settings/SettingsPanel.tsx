@@ -31,10 +31,13 @@ import {
   Eye,
   Server,
   Volume2,
+  Zap,
 } from 'lucide-react';
 import { VisualAuditLogViewer } from '../safety/VisualAuditLogViewer';
 import { McpServerPanel } from './McpServerPanel';
 import { VoiceSettingsPanel } from './VoiceSettingsPanel';
+import { SkydivePanel } from '../safety/SkydivePanel';
+import { triggerKillSwitch } from '../../lib/safety/killSwitch';
 
 interface Props {
   isOpen?: boolean;
@@ -80,7 +83,7 @@ export const SettingsPanel: React.FC<Props> = ({ isOpen, onClose, onOpenOnboardi
     setSearxngUrl,
   } = useSettingsStore();
 
-  const [activeSection, setActiveSection] = useState<'providers' | 'voice' | 'memory' | 'privacy' | 'shortcuts' | 'computerControl' | 'mcp'>('providers');
+  const [activeSection, setActiveSection] = useState<'providers' | 'voice' | 'memory' | 'privacy' | 'shortcuts' | 'computerControl' | 'skydive' | 'mcp'>('providers');
   const [newAppInput, setNewAppInput] = useState('');
   const [allowlistError, setAllowlistError] = useState<string | null>(null);
   const [pendingBrowserBundle, setPendingBrowserBundle] = useState<string | null>(null);
@@ -506,6 +509,16 @@ export const SettingsPanel: React.FC<Props> = ({ isOpen, onClose, onOpenOnboardi
         >
           <ShieldAlert size={13} aria-hidden="true" />
           <span>Computer Control</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeSection === 'skydive'}
+          className={`settings-nav-tab ${activeSection === 'skydive' ? 'active' : ''}`}
+          onClick={() => setActiveSection('skydive')}
+        >
+          <Zap size={13} aria-hidden="true" />
+          <span>Skydive</span>
         </button>
         <button
           type="button"
@@ -1862,7 +1875,6 @@ export const SettingsPanel: React.FC<Props> = ({ isOpen, onClose, onOpenOnboardi
                         type="button"
                         className="btn-secondary"
                         onClick={async () => {
-                          const { triggerKillSwitch } = await import('../../lib/safety/killSwitch');
                           await triggerKillSwitch('Manual test trigger from settings');
                           setKillSwitchTripped(true, 'Manual test trigger from settings');
                         }}
@@ -2180,6 +2192,12 @@ export const SettingsPanel: React.FC<Props> = ({ isOpen, onClose, onOpenOnboardi
         {activeSection === 'voice' && (
           <div className="settings-section" role="tabpanel" aria-label="Human Voice and Speech Settings">
             <VoiceSettingsPanel />
+          </div>
+        )}
+
+        {activeSection === 'skydive' && (
+          <div className="settings-section" role="tabpanel" aria-label="Skydive Real-Time Computer Use">
+            <SkydivePanel />
           </div>
         )}
 

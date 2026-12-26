@@ -14,9 +14,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: 'macos-latest'
-            args: '--target universal-apple-darwin'
-          - platform: 'windows-latest'
+          - name: macos-aarch64
+            platform: 'macos-latest'
+            rust_targets: 'aarch64-apple-darwin'
+            args: '--target aarch64-apple-darwin'
+          - name: macos-x86_64
+            platform: 'macos-latest'
+            rust_targets: 'x86_64-apple-darwin'
+            args: '--target x86_64-apple-darwin'
+          - name: windows-x86_64
+            platform: 'windows-latest'
+            rust_targets: ''
+            args: ''
+          - name: linux-x86_64
+            platform: 'ubuntu-22.04'
+            rust_targets: ''
             args: ''
 
     runs-on: ${{ matrix.platform }}
@@ -24,6 +36,21 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Install Linux System Dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -34,7 +61,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Rust Cache
         uses: swatinem/rust-cache@v2
@@ -45,7 +72,7 @@ jobs:
         run: npm ci
 
       - name: Fetch and Verify Semantic Models (macOS/Linux)
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform != 'windows-latest'
         run: bash scripts/fetch-models.sh
 
       - name: Fetch and Verify Semantic Models (Windows)
@@ -57,21 +84,104 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # macOS Notarization & Code Signing Secrets
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # Windows Code Signing Secrets
-          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-          # Tauri Secure Updater Keypair
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # -----------------------------------------------------------------
+          # Optional code-signing, notarization, and updater secrets.
+          # Leave commented out for unsigned CI builds. Uncomment the entries
+          # below once the corresponding repository secrets are configured:
+          #
+          # macOS Code Signing & Notarization:
+          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_ID: ${{ secrets.APPLE_ID }}
+          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          #
+          # Windows Code Signing:
+          # WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          # WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          #
+          # Tauri Secure Updater Keypair:
+          # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # -----------------------------------------------------------------
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Aeio v__VERSION__'
-          releaseBody: 'Official signed release assets for Aeio desktop assistant.'
+          releaseBody: 'Official release assets for Aeio desktop assistant. Verify downloads against SHA256SUMS.txt.'
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Generate Platform SHA-256 Checksums (macOS)
+        if: matrix.platform == 'macos-latest'
+        run: |
+          mkdir -p checksums
+          : > "checksums/${{ matrix.name }}.sha256"
+          while IFS= read -r -d '' file; do
+            hash="$(shasum -a 256 "$file" | awk '{print $1}')"
+            printf '%s  %s\n' "$hash" "$(basename "$file")" >> "checksums/${{ matrix.name }}.sha256"
+          done < <(find src-tauri/target/*/release/bundle -type f \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.sig' -o -name '*.zip' \) -print0 | sort -z)
+          cat "checksums/${{ matrix.name }}.sha256"
+
+      - name: Generate Platform SHA-256 Checksums (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          mkdir -p checksums
+          : > "checksums/${{ matrix.name }}.sha256"
+          while IFS= read -r -d '' file; do
+            hash="$(sha256sum "$file" | awk '{print $1}')"
+            printf '%s  %s\n' "$hash" "$(basename "$file")" >> "checksums/${{ matrix.name }}.sha256"
+          done < <(find src-tauri/target/release/bundle -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' -o -name '*.sig' \) -print0 | sort -z)
+          cat "checksums/${{ matrix.name }}.sha256"
+
+      - name: Generate Platform SHA-256 Checksums (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path checksums | Out-Null
+          $files = Get-ChildItem -Path "src-tauri/target/release/bundle" -Recurse -File -Include *.exe,*.msi,*.zip,*.sig | Sort-Object FullName
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($f.Name)"
+          }
+          $lines | Set-Content -Path "checksums/${{ matrix.name }}.sha256" -Encoding ascii
+          Get-Content "checksums/${{ matrix.name }}.sha256"
+
+      - name: Upload Platform Checksum Fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksum-${{ matrix.name }}
+          path: checksums/${{ matrix.name }}.sha256
+          if-no-files-found: warn
+
+  checksums:
+    needs: release
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Download All Platform Checksum Fragments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: checksum-*
+          path: checksum-fragments
+          merge-multiple: true
+
+      - name: Aggregate SHA256SUMS.txt
+        run: |
+          cat checksum-fragments/*.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS.txt
+
+      - name: Attach SHA256SUMS.txt to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" SHA256SUMS.txt --clobber

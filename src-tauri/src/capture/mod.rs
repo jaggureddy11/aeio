@@ -1,0 +1,682 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
+
+/// Represents an available display or capture target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaptureSource {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+fn default_capture_backend() -> String {
+    "unavailable".to_string()
+}
+
+/// Telemetry summary of the live screen stream worker.
+///
+/// # Phase 2 Upgrade Hook
+/// - **macOS**: Swap `CGDisplayCreateImage` for `ScreenCaptureKit` (`SCStream`) to enable
+///   hardware-accelerated multi-display/window streaming with lower CPU overhead and
+///   zero per-frame full-surface copies.
+/// - **Windows**: Swap the GDI/PowerShell `CopyFromScreen` fallback for
+///   `Windows.Graphics.Capture` (`IGraphicsCaptureItem` + Direct3D11 frame pool).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScreenStreamStatus {
+    pub running: bool,
+    pub fps: f32,
+    pub max_frames: usize,
+    pub diff_threshold: f32,
+    pub latest_seq: u64,
+    pub frames_captured: u64,
+    pub frames_skipped_unchanged: u64,
+    pub frames_dropped_stale: u64,
+    pub buffered_frames: usize,
+    #[serde(default)]
+    pub last_capture_ms: Option<f64>,
+    #[serde(default = "default_capture_backend")]
+    pub capture_backend: String,
+}
+
+/// Single ephemeral in-memory frame captured by the stream worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralFrame {
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub width: u32,
+    pub height: u32,
+    pub hash: String,
+    pub changed: bool,
+    pub base64: String,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScreenFrameEvent {
+    seq: u64,
+    timestamp_ms: i64,
+    width: u32,
+    height: u32,
+    hash: String,
+    changed: bool,
+}
+
+struct StreamState {
+    running: bool,
+    fps: f32,
+    max_frames: usize,
+    diff_threshold: f32,
+    latest_seq: u64,
+    frames_captured: u64,
+    frames_skipped_unchanged: u64,
+    frames_dropped_stale: u64,
+    frames: VecDeque<EphemeralFrame>,
+    last_raw_bytes: Option<Vec<u8>>,
+    last_capture_ms: Option<f64>,
+    capture_backend: String,
+}
+
+impl Default for StreamState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            fps: 2.0,
+            max_frames: 6,
+            diff_threshold: 0.005,
+            latest_seq: 0,
+            frames_captured: 0,
+            frames_skipped_unchanged: 0,
+            frames_dropped_stale: 0,
+            frames: VecDeque::with_capacity(6),
+            last_raw_bytes: None,
+            last_capture_ms: None,
+            capture_backend: default_capture_backend(),
+        }
+    }
+}
+
+fn status_from_state(state: &StreamState) -> ScreenStreamStatus {
+    ScreenStreamStatus {
+        running: state.running,
+        fps: state.fps,
+        max_frames: state.max_frames,
+        diff_threshold: state.diff_threshold,
+        latest_seq: state.latest_seq,
+        frames_captured: state.frames_captured,
+        frames_skipped_unchanged: state.frames_skipped_unchanged,
+        frames_dropped_stale: state.frames_dropped_stale,
+        buffered_frames: state.frames.len(),
+        last_capture_ms: state.last_capture_ms,
+        capture_backend: state.capture_backend.clone(),
+    }
+}
+
+fn record_capture_telemetry(backend: &str, capture_ms: Option<f64>) {
+    let mut state = stream_lock().lock().unwrap_or_else(|e| e.into_inner());
+    state.capture_backend = backend.to_string();
+    state.last_capture_ms = capture_ms;
+}
+
+/// RAII cleanup guard ensuring temporary capture PNGs are always deleted immediately after reading.
+pub struct TempFileGuard(pub PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+static STREAM_STATE: OnceLock<Mutex<StreamState>> = OnceLock::new();
+static STREAM_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn stream_lock() -> &'static Mutex<StreamState> {
+    STREAM_STATE.get_or_init(|| Mutex::new(StreamState::default()))
+}
+
+/// Fast deterministic byte-sample change detector returning a normalized difference in `0.0..=1.0`.
+/// Samples up to 4096 evenly-spaced positions across the frame payload for O(1) latency.
+pub fn compute_frame_diff(prev: &[u8], curr: &[u8]) -> f32 {
+    if prev.is_empty() && curr.is_empty() {
+        return 0.0;
+    }
+    if prev.is_empty() || curr.is_empty() {
+        return 1.0;
+    }
+    if prev == curr {
+        return 0.0;
+    }
+
+    let min_len = prev.len().min(curr.len());
+    let max_len = prev.len().max(curr.len());
+    let len_ratio_diff = (max_len - min_len) as f32 / max_len as f32;
+
+    const MAX_SAMPLES: usize = 4096;
+    let samples = min_len.min(MAX_SAMPLES);
+    let step = if samples > 1 {
+        (min_len - 1) as f64 / (samples - 1) as f64
+    } else {
+        1.0
+    };
+
+    let mut diff_count = 0usize;
+    for i in 0..samples {
+        let idx = (i as f64 * step).round() as usize;
+        if prev[idx] != curr[idx] {
+            diff_count += 1;
+        }
+    }
+
+    let content_diff = diff_count as f32 / samples as f32;
+    let combined = content_diff.max(len_ratio_diff * 0.5 + content_diff * 0.5);
+    combined.clamp(0.0, 1.0)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Lists available displays/capture sources. Uses Tauri monitor enumeration when available.
+pub fn list_capture_sources(app: Option<&AppHandle>) -> Vec<CaptureSource> {
+    if let Some(app_handle) = app {
+        if let Ok(monitors) = app_handle.available_monitors() {
+            if !monitors.is_empty() {
+                let primary_name = app_handle
+                    .primary_monitor()
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.name().cloned());
+
+                return monitors
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, monitor)| {
+                        let name = monitor
+                            .name()
+                            .cloned()
+                            .unwrap_or_else(|| format!("Display {}", idx + 1));
+                        let size = monitor.size();
+                        let is_primary = primary_name
+                            .as_deref()
+                            .map(|p| p == name.as_str())
+                            .unwrap_or(idx == 0);
+                        CaptureSource {
+                            id: format!("display-{}", idx),
+                            name,
+                            kind: "screen".to_string(),
+                            width: size.width,
+                            height: size.height,
+                            is_primary,
+                        }
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    vec![CaptureSource {
+        id: "display-0".to_string(),
+        name: "Primary Display".to_string(),
+        kind: "screen".to_string(),
+        width: 1920,
+        height: 1080,
+        is_primary: true,
+    }]
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{c_char, c_void, CString};
+
+    type CFTypeRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFMutableDataRef = *mut c_void;
+    type CFStringRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+    type CGDirectDisplayID = u32;
+    type CGImageRef = *const c_void;
+    type CGImageDestinationRef = *mut c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFDataCreateMutable(allocator: CFAllocatorRef, capacity: CFIndex) -> CFMutableDataRef;
+        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFStringCreateWithCString(
+            alloc: CFAllocatorRef,
+            c_str: *const c_char,
+            encoding: CFStringEncoding,
+        ) -> CFStringRef;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> CGDirectDisplayID;
+        fn CGDisplayCreateImage(display_id: CGDirectDisplayID) -> CGImageRef;
+        fn CGImageGetWidth(image: CGImageRef) -> usize;
+        fn CGImageGetHeight(image: CGImageRef) -> usize;
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    extern "C" {
+        fn CGImageDestinationCreateWithData(
+            data: CFMutableDataRef,
+            type_: CFStringRef,
+            count: usize,
+            options: CFDictionaryRef,
+        ) -> CGImageDestinationRef;
+        fn CGImageDestinationAddImage(
+            idst: CGImageDestinationRef,
+            image: CGImageRef,
+            properties: CFDictionaryRef,
+        );
+        fn CGImageDestinationFinalize(idst: CGImageDestinationRef) -> bool;
+    }
+
+    /// RAII guard for owned CoreFoundation / CoreGraphics / ImageIO objects (`CFRelease` on drop).
+    struct CFRef(CFTypeRef);
+
+    impl CFRef {
+        unsafe fn from_owned(ptr: CFTypeRef) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CFRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    /// Captures the main display in-process via CoreGraphics and encodes it via ImageIO
+    /// (zero subprocess spawn, zero temporary disk file).
+    ///
+    /// Supports UTIs such as `"public.png"` and `"public.jpeg"`.
+    pub fn capture_main_display(uti: &str) -> Result<(Vec<u8>, u32, u32), String> {
+        let uti_cstr = CString::new(uti).map_err(|e| format!("Invalid UTI string: {}", e))?;
+        unsafe {
+            let display_id = CGMainDisplayID();
+            let image = CFRef::from_owned(CGDisplayCreateImage(display_id))
+                .ok_or_else(|| "CGDisplayCreateImage returned null".to_string())?;
+
+            let width = CGImageGetWidth(image.as_ptr());
+            let height = CGImageGetHeight(image.as_ptr());
+            if width == 0 || height == 0 {
+                return Err("CGDisplayCreateImage returned zero-dimension image".to_string());
+            }
+
+            let data = CFRef::from_owned(CFDataCreateMutable(std::ptr::null(), 0) as CFTypeRef)
+                .ok_or_else(|| "CFDataCreateMutable returned null".to_string())?;
+
+            let uti_cf = CFRef::from_owned(CFStringCreateWithCString(
+                std::ptr::null(),
+                uti_cstr.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            ))
+            .ok_or_else(|| "CFStringCreateWithCString returned null".to_string())?;
+
+            let dest = CFRef::from_owned(CGImageDestinationCreateWithData(
+                data.as_ptr() as CFMutableDataRef,
+                uti_cf.as_ptr(),
+                1,
+                std::ptr::null(),
+            ) as CFTypeRef)
+            .ok_or_else(|| "CGImageDestinationCreateWithData returned null".to_string())?;
+
+            CGImageDestinationAddImage(
+                dest.as_ptr() as CGImageDestinationRef,
+                image.as_ptr(),
+                std::ptr::null(),
+            );
+
+            if !CGImageDestinationFinalize(dest.as_ptr() as CGImageDestinationRef) {
+                return Err("CGImageDestinationFinalize failed".to_string());
+            }
+
+            let len = CFDataGetLength(data.as_ptr());
+            if len <= 0 {
+                return Err("Encoded image buffer is empty".to_string());
+            }
+            let ptr = CFDataGetBytePtr(data.as_ptr());
+            if ptr.is_null() {
+                return Err("CFDataGetBytePtr returned null".to_string());
+            }
+
+            let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+            let w = u32::try_from(width).unwrap_or(u32::MAX);
+            let h = u32::try_from(height).unwrap_or(u32::MAX);
+            Ok((bytes, w, h))
+        }
+    }
+}
+
+/// Captures a single ephemeral PNG frame into memory, preferring in-process CoreGraphics on macOS
+/// and falling back to the CLI capture utility (with guaranteed temp-file cleanup) if needed.
+fn capture_ephemeral_bytes() -> Result<(Vec<u8>, u32, u32), String> {
+    let start = Instant::now();
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok((bytes, width, height)) = macos::capture_main_display("public.png") {
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            record_capture_telemetry("coregraphics_inproc", Some(elapsed_ms));
+            return Ok((bytes, width, height));
+        }
+    }
+
+    let temp_dir = std::env::temp_dir().join("aeio_ephemeral_stream");
+    let file_path = temp_dir.join(format!("frame_{}.png", uuid::Uuid::new_v4()));
+    let _cleanup = TempFileGuard(file_path.clone());
+
+    let result = (|| -> Result<(Vec<u8>, u32, u32), String> {
+        let captured_path = crate::safety::capture_native_screenshot(&file_path)?;
+        let bytes = std::fs::read(&captured_path)
+            .map_err(|e| format!("Failed to read ephemeral capture bytes: {}", e))?;
+        let (width, height) =
+            crate::tools::os_automation::get_png_dimensions(&bytes).unwrap_or((1920, 1080));
+        Ok((bytes, width, height))
+    })();
+
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    match &result {
+        Ok(_) => {
+            #[cfg(target_os = "macos")]
+            let backend = "screencapture_cli";
+            #[cfg(not(target_os = "macos"))]
+            let backend = "os_capture_cli";
+            record_capture_telemetry(backend, Some(elapsed_ms));
+        }
+        Err(_) => {
+            record_capture_telemetry("unavailable", None);
+        }
+    }
+
+    result
+}
+
+fn push_frame_bytes(bytes: Vec<u8>, width: u32, height: u32) -> ScreenFrameEvent {
+    let timestamp_ms = Utc::now().timestamp_millis();
+    let hash = sha256_hex(&bytes);
+
+    let mut state = stream_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let changed = match state.last_raw_bytes.as_deref() {
+        None => true,
+        Some(prev) => compute_frame_diff(prev, &bytes) >= state.diff_threshold,
+    };
+
+    state.latest_seq = state.latest_seq.saturating_add(1);
+    let seq = state.latest_seq;
+    state.frames_captured = state.frames_captured.saturating_add(1);
+
+    if changed {
+        let base64_payload = format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&bytes)
+        );
+        let frame = EphemeralFrame {
+            seq,
+            timestamp_ms,
+            width,
+            height,
+            hash: hash.clone(),
+            changed: true,
+            base64: base64_payload,
+            mime: "image/png".to_string(),
+        };
+        let cap = state.max_frames;
+        state.frames.push_back(frame);
+        while state.frames.len() > cap {
+            state.frames.pop_front();
+            state.frames_dropped_stale = state.frames_dropped_stale.saturating_add(1);
+        }
+        state.last_raw_bytes = Some(bytes);
+    } else {
+        state.frames_skipped_unchanged = state.frames_skipped_unchanged.saturating_add(1);
+    }
+
+    ScreenFrameEvent {
+        seq,
+        timestamp_ms,
+        width,
+        height,
+        hash,
+        changed,
+    }
+}
+
+/// Starts the background ephemeral screen frame streamer.
+pub fn start_screen_stream(
+    app: Option<AppHandle>,
+    fps: Option<f32>,
+    max_frames: Option<usize>,
+    diff_threshold: Option<f32>,
+) -> ScreenStreamStatus {
+    let clamped_fps = fps.unwrap_or(2.0).clamp(0.5, 10.0);
+    let clamped_max_frames = max_frames.unwrap_or(6).clamp(1, 30);
+    let clamped_threshold = diff_threshold.unwrap_or(0.005).clamp(0.0, 1.0);
+
+    let gen = STREAM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let status = {
+        let mut state = stream_lock().lock().unwrap_or_else(|e| e.into_inner());
+        state.running = true;
+        state.fps = clamped_fps;
+        state.max_frames = clamped_max_frames;
+        state.diff_threshold = clamped_threshold;
+        while state.frames.len() > clamped_max_frames {
+            state.frames.pop_front();
+            state.frames_dropped_stale = state.frames_dropped_stale.saturating_add(1);
+        }
+        status_from_state(&state)
+    };
+
+    if cfg!(not(test)) {
+        let interval = Duration::from_secs_f32(1.0 / clamped_fps);
+        let _ = std::thread::Builder::new()
+            .name(format!("aeio-screen-stream-{}", gen))
+            .spawn(move || {
+                loop {
+                    if STREAM_GEN.load(Ordering::SeqCst) != gen {
+                        break;
+                    }
+
+                    let tick_start = std::time::Instant::now();
+                    if let Ok((bytes, width, height)) = capture_ephemeral_bytes() {
+                        if STREAM_GEN.load(Ordering::SeqCst) != gen {
+                            break;
+                        }
+                        let evt = push_frame_bytes(bytes, width, height);
+                        if let Some(ref handle) = app {
+                            let _ = handle.emit("screen-stream-frame", &evt);
+                        }
+                    }
+
+                    let elapsed = tick_start.elapsed();
+                    if elapsed < interval {
+                        std::thread::sleep(interval - elapsed);
+                    }
+                }
+            });
+    }
+
+    status
+}
+
+/// Stops the live screen stream worker thread cleanly.
+pub fn stop_screen_stream() -> ScreenStreamStatus {
+    STREAM_GEN.fetch_add(1, Ordering::SeqCst);
+    let mut state = stream_lock().lock().unwrap_or_else(|e| e.into_inner());
+    state.running = false;
+    status_from_state(&state)
+}
+
+/// Returns current stream telemetry and ring buffer occupancy.
+pub fn get_screen_stream_status() -> ScreenStreamStatus {
+    let state = stream_lock().lock().unwrap_or_else(|e| e.into_inner());
+    status_from_state(&state)
+}
+
+/// Returns the newest buffered ephemeral frame (if any).
+pub fn get_latest_frame() -> Option<EphemeralFrame> {
+    let state = stream_lock().lock().unwrap_or_else(|e| e.into_inner());
+    state.frames.back().cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static STREAM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_compute_frame_diff_deterministic() {
+        let a = vec![10u8; 1024];
+        let b = vec![10u8; 1024];
+        assert_eq!(compute_frame_diff(&a, &b), 0.0);
+
+        let c = vec![250u8; 1024];
+        assert_eq!(compute_frame_diff(&a, &c), 1.0);
+
+        let mut d = a.clone();
+        for i in (0..d.len()).step_by(2) {
+            d[i] = 99;
+        }
+        let diff = compute_frame_diff(&a, &d);
+        assert!(diff > 0.4 && diff < 0.6, "expected ~0.5 diff, got {}", diff);
+
+        assert_eq!(compute_frame_diff(&[], &[]), 0.0);
+        assert_eq!(compute_frame_diff(&[], &a), 1.0);
+        assert_eq!(compute_frame_diff(&a, &[]), 1.0);
+    }
+
+    #[test]
+    fn test_ring_buffer_skips_unchanged_and_caps_size() {
+        let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Reset local stream state
+        {
+            let mut state = stream_lock().lock().unwrap_or_else(|e| e.into_inner());
+            *state = StreamState {
+                max_frames: 2,
+                diff_threshold: 0.05,
+                ..StreamState::default()
+            };
+        }
+
+        let evt1 = push_frame_bytes(vec![1u8; 128], 100, 100);
+        assert!(evt1.changed);
+
+        // Identical frame should be skipped (no redundant base64 pushed)
+        let evt2 = push_frame_bytes(vec![1u8; 128], 100, 100);
+        assert!(!evt2.changed);
+        let st = get_screen_stream_status();
+        assert_eq!(st.frames_captured, 2);
+        assert_eq!(st.frames_skipped_unchanged, 1);
+        assert_eq!(st.buffered_frames, 1);
+
+        // Push 2 more distinct frames; cap of 2 evicts oldest
+        let evt3 = push_frame_bytes(vec![2u8; 128], 100, 100);
+        let evt4 = push_frame_bytes(vec![3u8; 128], 100, 100);
+        assert!(evt3.changed && evt4.changed);
+        let final_status = get_screen_stream_status();
+        assert_eq!(final_status.buffered_frames, 2);
+        assert_eq!(final_status.frames_dropped_stale, 1);
+        assert_eq!(get_latest_frame().unwrap().seq, evt4.seq);
+    }
+
+    #[test]
+    fn test_temp_file_guard_deletes_on_drop() {
+        let path = std::env::temp_dir().join(format!("aeio_drop_guard_{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"dummy").unwrap();
+        assert!(path.exists());
+        {
+            let _guard = TempFileGuard(path.clone());
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_list_capture_sources_fallback() {
+        let sources = list_capture_sources(None);
+        assert_eq!(sources.len(), 1);
+        assert!(sources[0].is_primary);
+        assert_eq!(sources[0].kind, "screen");
+    }
+
+    #[test]
+    fn test_stream_start_clamps_bounds() {
+        let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let started = start_screen_stream(None, Some(99.0), Some(100), Some(2.0));
+        assert!(started.running);
+        assert_eq!(started.fps, 10.0);
+        assert_eq!(started.max_frames, 30);
+        assert_eq!(started.diff_threshold, 1.0);
+        let stopped = stop_screen_stream();
+        assert!(!stopped.running);
+    }
+
+    #[test]
+    fn test_stream_status_serde_defaults_for_telemetry_fields() {
+        let legacy_json = r#"{
+            "running": false,
+            "fps": 2.0,
+            "max_frames": 6,
+            "diff_threshold": 0.005,
+            "latest_seq": 3,
+            "frames_captured": 3,
+            "frames_skipped_unchanged": 1,
+            "frames_dropped_stale": 0,
+            "buffered_frames": 2
+        }"#;
+        let parsed: ScreenStreamStatus = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.last_capture_ms, None);
+        assert_eq!(parsed.capture_backend, "unavailable");
+    }
+
+    #[test]
+    fn test_record_capture_telemetry_updates_status() {
+        let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        record_capture_telemetry("coregraphics_inproc", Some(12.5));
+        let st = get_screen_stream_status();
+        assert_eq!(st.capture_backend, "coregraphics_inproc");
+        assert_eq!(st.last_capture_ms, Some(12.5));
+
+        record_capture_telemetry("screencapture_cli", Some(85.25));
+        let st2 = get_screen_stream_status();
+        assert_eq!(st2.capture_backend, "screencapture_cli");
+        assert_eq!(st2.last_capture_ms, Some(85.25));
+
+        record_capture_telemetry("unavailable", None);
+        let st3 = get_screen_stream_status();
+        assert_eq!(st3.capture_backend, "unavailable");
+        assert_eq!(st3.last_capture_ms, None);
+    }
+}

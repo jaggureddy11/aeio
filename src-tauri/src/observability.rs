@@ -231,6 +231,65 @@ impl ErrorLogger {
             }
         }
 
+        // 6. Redact Google/Gemini API keys: AIza...
+        while let Some(start_idx) = result.find("AIza") {
+            let after_prefix = start_idx + 4;
+            let end_idx = result[after_prefix..]
+                .find(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                .map(|rel| after_prefix + rel)
+                .unwrap_or(result.len());
+            if end_idx - start_idx >= 20 {
+                result.replace_range(start_idx..end_idx, "<redacted_key>");
+            } else {
+                break;
+            }
+        }
+
+        // 7. Redact Hugging Face tokens: hf_...
+        while let Some(start_idx) = result.find("hf_") {
+            let after_prefix = start_idx + 3;
+            let end_idx = result[after_prefix..]
+                .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                .map(|rel| after_prefix + rel)
+                .unwrap_or(result.len());
+            if end_idx - start_idx >= 15 {
+                result.replace_range(start_idx..end_idx, "<redacted_key>");
+            } else {
+                break;
+            }
+        }
+
+        // 8. Redact AWS Access Key IDs: AKIA...
+        while let Some(start_idx) = result.find("AKIA") {
+            let after_prefix = start_idx + 4;
+            let end_idx = result[after_prefix..]
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .map(|rel| after_prefix + rel)
+                .unwrap_or(result.len());
+            if end_idx - start_idx >= 16 {
+                result.replace_range(start_idx..end_idx, "<redacted_key>");
+            } else {
+                break;
+            }
+        }
+
+        // 9. Redact Bearer authorization tokens: Bearer <token>
+        let mut search_from = 0usize;
+        while let Some(rel) = result[search_from..].find("Bearer ") {
+            let start_idx = search_from + rel;
+            let token_start = start_idx + "Bearer ".len();
+            let token_end = result[token_start..]
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == ';')
+                .map(|r| token_start + r)
+                .unwrap_or(result.len());
+            if token_end > token_start && &result[token_start..token_end] != "<redacted_key>" {
+                result.replace_range(token_start..token_end, "<redacted_key>");
+                search_from = token_start + "<redacted_key>".len();
+            } else {
+                search_from = token_end;
+            }
+        }
+
         result
     }
 
@@ -372,6 +431,14 @@ mod tests {
         assert!(!sanitized.contains("sk-proj-"));
         assert!(sanitized.contains("<redacted_path>"));
         assert!(sanitized.contains("<redacted_key>"));
+
+        let extended = "gemini=AIzaSyA1234567890abcdefghijk hf=hf_1234567890abcdef1234 aws=AKIAIOSFODNN7EXAMPLE auth=\"Bearer eyJhbGciOiJIUzI1NiJ9.secret\"";
+        let sanitized_ext = ErrorLogger::sanitize(extended);
+        assert!(!sanitized_ext.contains("AIzaSy"));
+        assert!(!sanitized_ext.contains("hf_1234"));
+        assert!(!sanitized_ext.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!sanitized_ext.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(sanitized_ext.contains("Bearer <redacted_key>"));
     }
 
     #[test]

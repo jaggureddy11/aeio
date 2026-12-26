@@ -34,14 +34,25 @@ describe('Aeio Free Hosted Proxy Server', () => {
     });
   });
 
-  it('GET /health returns service status and configured cap', async () => {
+  it('GET /health returns service status, version 1.1.0, and requires Bedrock creds', async () => {
     const req = new Request('https://proxy.aeio.internal/health', { method: 'GET' });
-    const res = await worker.fetch(req, mockEnv);
+    const res = await worker.fetch(req, { ...mockEnv, AWS_REGION: 'ap-southeast-2' });
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.status).toBe('ok');
+    expect(body.version).toBe('1.1.0');
     expect(body.dailyCap).toBe(30);
     expect(body.service).toBe('aeio-free-proxy');
+    expect(body.backendProvider).toBe('anthropic-proxy');
+
+    const bedrockRes = await worker.fetch(req, {
+      ...mockEnv,
+      AWS_REGION: 'ap-southeast-2',
+      AWS_ACCESS_KEY_ID: 'AKIAEXAMPLE',
+      AWS_SECRET_ACCESS_KEY: 'SECRETEXAMPLE',
+    });
+    const bedrockBody = await bedrockRes.json();
+    expect(bedrockBody.backendProvider).toBe('aws-bedrock');
   });
 
   it('POST /v1/chat rejects requests missing X-Installation-Id with 400', async () => {
@@ -332,5 +343,70 @@ describe('Aeio Free Hosted Proxy Server', () => {
     expect(res.status).toBe(429);
     const body = await res.json();
     expect(body.error).toBe('burst_rate_limit_exceeded');
+  });
+
+  it('POST /v1/chat rejects unknown model and oversized messages array with 400', async () => {
+    const badModelRes = await worker.fetch(
+      new Request('https://proxy.aeio.internal/v1/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Installation-Id': 'validation-client',
+        },
+        body: JSON.stringify({
+          model: 'unknown.model-v9:9',
+          messages: [{ role: 'user', content: 'Hello' }],
+        }),
+      }),
+      mockEnv
+    );
+    expect(badModelRes.status).toBe(400);
+    const badModelBody = await badModelRes.json();
+    expect(badModelBody.error).toBe('invalid_model');
+
+    const tooManyMessages = Array.from({ length: 101 }, (_, i) => ({
+      role: 'user',
+      content: `msg ${i}`,
+    }));
+    const tooManyRes = await worker.fetch(
+      new Request('https://proxy.aeio.internal/v1/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Installation-Id': 'validation-client',
+        },
+        body: JSON.stringify({ messages: tooManyMessages }),
+      }),
+      mockEnv
+    );
+    expect(tooManyRes.status).toBe(400);
+    const tooManyBody = await tooManyRes.json();
+    expect(tooManyBody.error).toBe('messages_too_many');
+  });
+
+  it('fails closed with 503 when RATE_LIMITER binding throws', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const brokenLimiterEnv: Env = {
+      ...mockEnv,
+      RATE_LIMITER: {
+        limit: vi.fn().mockRejectedValue(new Error('rate limiter outage')),
+      },
+    };
+    const res = await worker.fetch(
+      new Request('https://proxy.aeio.internal/v1/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Installation-Id': 'limiter-error-client',
+        },
+        body: JSON.stringify({ messages: [{ role: 'user', content: 'Hello' }] }),
+      }),
+      brokenLimiterEnv
+    );
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body.error).toBe('rate_limiter_unavailable');
+    expect(errorSpy).toHaveBeenCalled();
+    errorSpy.mockRestore();
   });
 });

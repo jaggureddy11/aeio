@@ -1,6 +1,7 @@
 use std::thread;
 use std::time::Duration;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::AppHandle;
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
@@ -8,7 +9,53 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use super::action_classifier::{classify_action_risk, ActionIntent, RiskLevel};
 use super::allowlist::{get_config, is_hard_blocked};
 use super::kill_switch::is_halt_triggered;
-use super::overlay::show_overlay;
+use super::overlay::{hide_overlay, show_overlay};
+
+/// Default bounded hold duration (milliseconds) for sustained key/button holds.
+pub const DEFAULT_HOLD_MS: u64 = 250;
+
+/// Hard upper bound (milliseconds) for any sustained key/button hold.
+pub const MAX_HOLD_MS: u64 = 1000;
+
+/// Clamps a requested hold duration (in milliseconds) to `1..=MAX_HOLD_MS`,
+/// defaulting to `DEFAULT_HOLD_MS` when `None`.
+pub fn clamp_hold_duration_ms(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(DEFAULT_HOLD_MS).clamp(1, MAX_HOLD_MS)
+}
+
+struct OverlayHideGuard<'a> {
+    app: Option<&'a AppHandle>,
+}
+
+impl Drop for OverlayHideGuard<'_> {
+    fn drop(&mut self) {
+        hide_overlay(self.app);
+    }
+}
+
+trait KeyReleaseSink {
+    fn release_key(&mut self, key: Key);
+}
+
+impl KeyReleaseSink for Enigo {
+    fn release_key(&mut self, key: Key) {
+        crate::session::mark_agent_input_event();
+        let _ = self.key(key, Direction::Release);
+    }
+}
+
+struct ModifierReleaseGuard<'a, S: KeyReleaseSink> {
+    sink: &'a mut S,
+    pressed: Vec<Key>,
+}
+
+impl<S: KeyReleaseSink> Drop for ModifierReleaseGuard<'_, S> {
+    fn drop(&mut self) {
+        for key in self.pressed.iter().rev() {
+            self.sink.release_key(*key);
+        }
+    }
+}
 
 fn default_left_button() -> String {
     "left".to_string()
@@ -57,6 +104,23 @@ pub struct SimulatedActionRequest {
     pub step_number: u32,
     pub total_steps: u32,
     pub operator_approved: bool,
+    #[serde(default)]
+    pub approval_nonce: Option<String>,
+}
+
+/// Computes a deterministic SHA-256 hex digest binding an approval nonce to the
+/// action's target bundle ID, intent text, intended state change, and step number.
+pub fn compute_action_digest(request: &SimulatedActionRequest) -> String {
+    let payload = format!(
+        "{}|{}|{:?}|{}",
+        request.intent.target_app_bundle_id.trim().to_lowercase(),
+        request.intent.natural_language_intent,
+        request.intent.intended_state_change,
+        request.step_number,
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(payload.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 /// Result returned from executing a guarded action.
@@ -139,12 +203,20 @@ pub fn validate_action_policy(
 
     // Check 6: Risk Classification & Human Approval Gate
     let risk = classify_action_risk(&request.intent);
-    if risk != RiskLevel::Low && !request.operator_approved {
-        return Err(format!(
-            "Action refused: Proposed action is classified as {:?} Risk ('{}') and requires upfront human operator approval.",
-            risk,
-            request.intent.natural_language_intent
-        ));
+    if risk != RiskLevel::Low {
+        if let Some(ref nonce) = request.approval_nonce {
+            let digest = compute_action_digest(request);
+            if !crate::session::consume_action_approval(nonce, &digest) {
+                return Err("Invalid, expired, or already-used approval nonce.".to_string());
+            }
+        } else if !request.operator_approved {
+            // Legacy fallback: callers should prefer single-use `approval_nonce` issued by `issue_action_approval`.
+            return Err(format!(
+                "Action refused: Proposed action is classified as {:?} Risk ('{}') and requires upfront human operator approval.",
+                risk,
+                request.intent.natural_language_intent
+            ));
+        }
     }
 
     Ok(())
@@ -158,9 +230,12 @@ pub fn execute_guarded_action(
     // Defense-in-depth policy evaluation
     validate_action_policy(request)?;
 
+    // Refuse when a Skydive session is actively Paused or Halted (Idle still permitted)
+    crate::session::ensure_session_can_act()?;
+
     let bundle = request.intent.target_app_bundle_id.trim().to_lowercase();
 
-    // Update active overlay HUD before input simulation
+    // Update active overlay HUD before input simulation and guarantee hide on exit/error
     show_overlay(
         app,
         &bundle,
@@ -169,6 +244,7 @@ pub fn execute_guarded_action(
         request.step_number,
         request.total_steps,
     );
+    let _overlay_guard = OverlayHideGuard { app };
 
     // Final pre-input verification of kill switch
     if is_halt_triggered() {
@@ -184,9 +260,12 @@ pub fn execute_guarded_action(
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| format!("Failed to initialize native input simulator: {:?}", e))?;
 
+    crate::session::mark_agent_input_event();
+
     match &request.action {
         ComputerAction::Click { x, y, button, double } => {
             let btn = parse_mouse_button(button);
+            crate::session::mark_agent_input_event();
             enigo
                 .move_mouse(*x, *y, Coordinate::Abs)
                 .map_err(|e| format!("Mouse move failed: {:?}", e))?;
@@ -201,6 +280,7 @@ pub fn execute_guarded_action(
                 });
             }
 
+            crate::session::mark_agent_input_event();
             enigo
                 .button(btn, Direction::Click)
                 .map_err(|e| format!("Mouse click failed: {:?}", e))?;
@@ -208,11 +288,13 @@ pub fn execute_guarded_action(
             if *double {
                 thread::sleep(Duration::from_millis(40));
                 if !is_halt_triggered() {
+                    crate::session::mark_agent_input_event();
                     let _ = enigo.button(btn, Direction::Click);
                 }
             }
         }
         ComputerAction::Move { x, y } => {
+            crate::session::mark_agent_input_event();
             enigo
                 .move_mouse(*x, *y, Coordinate::Abs)
                 .map_err(|e| format!("Mouse move failed: {:?}", e))?;
@@ -227,6 +309,7 @@ pub fn execute_guarded_action(
                 });
             }
 
+            crate::session::mark_agent_input_event();
             enigo
                 .text(text)
                 .map_err(|e| format!("Text typing failed: {:?}", e))?;
@@ -247,30 +330,40 @@ pub fn execute_guarded_action(
                 });
             }
 
-            // Press all modifiers down
+            // Press all modifiers down under a Drop guard so they are always released
+            let mut guard = ModifierReleaseGuard {
+                sink: &mut enigo,
+                pressed: Vec::with_capacity(parsed_keys.len().saturating_sub(1)),
+            };
             for key in &parsed_keys[..parsed_keys.len() - 1] {
-                let _ = enigo.key(*key, Direction::Press);
+                crate::session::mark_agent_input_event();
+                if let Err(e) = guard.sink.key(*key, Direction::Press) {
+                    return Err(format!("Modifier key press failed: {:?}", e));
+                }
+                guard.pressed.push(*key);
             }
 
             // Click the final key
             if let Some(final_key) = parsed_keys.last() {
-                let _ = enigo.key(*final_key, Direction::Click);
+                crate::session::mark_agent_input_event();
+                if let Err(e) = guard.sink.key(*final_key, Direction::Click) {
+                    return Err(format!("Final key click failed: {:?}", e));
+                }
             }
-
-            // Release all modifiers in reverse
-            for key in parsed_keys[..parsed_keys.len() - 1].iter().rev() {
-                let _ = enigo.key(*key, Direction::Release);
-            }
+            // Guard releases all modifiers in reverse order on drop
         }
         ComputerAction::Scroll { dx, dy } => {
             if *dy != 0 {
+                crate::session::mark_agent_input_event();
                 let _ = enigo.scroll(*dy, Axis::Vertical);
             }
             if *dx != 0 {
+                crate::session::mark_agent_input_event();
                 let _ = enigo.scroll(*dx, Axis::Horizontal);
             }
         }
         ComputerAction::Drag { start_x, start_y, end_x, end_y } => {
+            crate::session::mark_agent_input_event();
             enigo
                 .move_mouse(*start_x, *start_y, Coordinate::Abs)
                 .map_err(|e| format!("Drag start move failed: {:?}", e))?;
@@ -285,15 +378,20 @@ pub fn execute_guarded_action(
                 });
             }
 
+            crate::session::mark_agent_input_event();
             let _ = enigo.button(Button::Left, Direction::Press);
             thread::sleep(Duration::from_millis(30));
 
+            crate::session::mark_agent_input_event();
             let _ = enigo.move_mouse(*end_x, *end_y, Coordinate::Abs);
             thread::sleep(Duration::from_millis(30));
 
+            crate::session::mark_agent_input_event();
             let _ = enigo.button(Button::Left, Direction::Release);
         }
     }
+
+    crate::session::mark_agent_input_event();
 
     // Post-execution halt verification
     if is_halt_triggered() {
@@ -339,6 +437,7 @@ mod tests {
             step_number: 1,
             total_steps: 1,
             operator_approved: false,
+            approval_nonce: None,
         };
 
         let result = validate_action_policy(&req);
@@ -367,6 +466,7 @@ mod tests {
             step_number: 1,
             total_steps: 1,
             operator_approved: false,
+            approval_nonce: None,
         };
 
         let result = validate_action_policy(&req);
@@ -396,6 +496,7 @@ mod tests {
                 step_number: 1,
                 total_steps: 1,
                 operator_approved: true, // Even if claimed approved, hard blocklist rejects!
+                approval_nonce: None,
             };
 
             let result = validate_action_policy(&req);
@@ -426,6 +527,7 @@ mod tests {
             step_number: 1,
             total_steps: 1,
             operator_approved: false, // High / Medium risk requires approval!
+            approval_nonce: None,
         };
 
         let result = validate_action_policy(&req);
@@ -458,6 +560,7 @@ mod tests {
             step_number: 1,
             total_steps: 1,
             operator_approved: true,
+            approval_nonce: None,
         };
 
         let result = validate_action_policy(&req);
@@ -466,6 +569,99 @@ mod tests {
 
         reset_kill_switch();
         reset_config_for_tests();
+    }
+
+    #[test]
+    fn test_clamp_hold_duration_ms_bounds() {
+        assert_eq!(clamp_hold_duration_ms(None), DEFAULT_HOLD_MS);
+        assert_eq!(clamp_hold_duration_ms(Some(0)), 1);
+        assert_eq!(clamp_hold_duration_ms(Some(1)), 1);
+        assert_eq!(clamp_hold_duration_ms(Some(500)), 500);
+        assert_eq!(clamp_hold_duration_ms(Some(MAX_HOLD_MS)), MAX_HOLD_MS);
+        assert_eq!(clamp_hold_duration_ms(Some(50_000)), MAX_HOLD_MS);
+        assert_eq!(clamp_hold_duration_ms(Some(u64::MAX)), MAX_HOLD_MS);
+    }
+
+    #[derive(Default)]
+    struct MockReleaseSink {
+        released: Vec<Key>,
+    }
+
+    impl KeyReleaseSink for MockReleaseSink {
+        fn release_key(&mut self, key: Key) {
+            self.released.push(key);
+        }
+    }
+
+    #[test]
+    fn test_modifier_release_guard_releases_in_reverse_order_on_unwind() {
+        let mut sink = MockReleaseSink::default();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = ModifierReleaseGuard {
+                sink: &mut sink,
+                pressed: Vec::new(),
+            };
+            guard.pressed.push(Key::Meta);
+            guard.pressed.push(Key::Shift);
+            panic!("simulated failure during hold");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(sink.released, vec![Key::Shift, Key::Meta]);
+    }
+
+    #[test]
+    fn test_approval_nonce_single_use_and_tamper_rejected() {
+        let _guard = SAFETY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_kill_switch();
+        reset_config_for_tests();
+        set_master_toggle(true);
+        let _ = add_bundle_to_allowlist("com.apple.textedit");
+
+        let mut req = SimulatedActionRequest {
+            intent: ActionIntent {
+                natural_language_intent: "Save updated draft".to_string(),
+                target_app_bundle_id: "com.apple.textedit".to_string(),
+                target_element_description: "Save button".to_string(),
+                intended_state_change: IntendedStateChange::FileOperation,
+            },
+            action: ComputerAction::Click { x: 20, y: 20, button: "left".to_string(), double: false },
+            step_number: 2,
+            total_steps: 3,
+            operator_approved: false,
+            approval_nonce: None,
+        };
+
+        let digest = compute_action_digest(&req);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(digest, compute_action_digest(&req));
+
+        // 1. Valid nonce permits the exact matching action once
+        let nonce = crate::session::issue_action_approval(&digest);
+        req.approval_nonce = Some(nonce.clone());
+        assert!(validate_action_policy(&req).is_ok());
+
+        // 2. Replay of the already-used nonce is rejected even if operator_approved is true
+        req.operator_approved = true;
+        let replay_err = validate_action_policy(&req).unwrap_err();
+        assert!(replay_err.contains("Invalid, expired, or already-used approval nonce."));
+
+        // 3. Tampering with the action invalidates the nonce and consumes it
+        let nonce2 = crate::session::issue_action_approval(&digest);
+        let mut tampered = req.clone();
+        tampered.operator_approved = false;
+        tampered.approval_nonce = Some(nonce2.clone());
+        tampered.intent.natural_language_intent = "Delete document permanently".to_string();
+        let tamper_err = validate_action_policy(&tampered).unwrap_err();
+        assert!(tamper_err.contains("Invalid, expired, or already-used approval nonce."));
+
+        // Retrying with the untampered request using the same nonce must also fail
+        req.operator_approved = false;
+        req.approval_nonce = Some(nonce2);
+        let post_tamper_err = validate_action_policy(&req).unwrap_err();
+        assert!(post_tamper_err.contains("Invalid, expired, or already-used approval nonce."));
+
+        reset_config_for_tests();
+        reset_kill_switch();
     }
 }
 

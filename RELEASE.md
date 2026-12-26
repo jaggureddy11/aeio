@@ -10,6 +10,8 @@ All signing credentials and private keys must be stored in your GitHub repositor
 
 | Secret Name | Description | Platform | Official Documentation |
 | :--- | :--- | :--- | :--- |
+| `APPLE_CERTIFICATE` | Base64-encoded `.p12` Developer ID signing certificate (optional for unsigned CI) | macOS | [Apple Developer Certificates](https://developer.apple.com/support/certificates/) |
+| `APPLE_CERTIFICATE_PASSWORD` | Password for the `.p12` certificate file | macOS | [Apple Developer Certificates](https://developer.apple.com/support/certificates/) |
 | `APPLE_SIGNING_IDENTITY` | Full name of Apple Developer ID Certificate (e.g. `Developer ID Application: Your Name (TEAM_ID)`) | macOS | [Apple Developer Certificates](https://developer.apple.com/support/certificates/) |
 | `APPLE_ID` | Your Apple Developer account email address | macOS | [Apple ID Portal](https://appleid.apple.com/) |
 | `APPLE_PASSWORD` | App-specific password generated for notarization | macOS | [Sign in with App-Specific Passwords](https://support.apple.com/en-us/102654) |
@@ -21,18 +23,16 @@ All signing credentials and private keys must be stored in your GitHub repositor
 
 ---
 
-## 2. Generating the Tauri Updater Keypair
+## 2. Optional Tauri Updater Keypair
 
-The built-in auto-updater verifies release binaries using minisign keypairs.
+The placeholder `plugins.updater` block is intentionally omitted from `src-tauri/tauri.conf.json` until production signing keys and an update host are configured. To enable signed auto-updates later:
 
-1. In your local terminal, install and run the Tauri CLI signer generator:
+1. Install `tauri-plugin-updater` in `src-tauri/Cargo.toml` and register it in `src-tauri/src/lib.rs`.
+2. In your local terminal, generate a minisign keypair:
    ```bash
    npx @tauri-apps/cli signer generate -w ~/.tauri/aeio.key
    ```
-2. The command will output:
-   - A **public key** string (e.g. `dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk...`)
-   - A path to your **private key** (`~/.tauri/aeio.key`)
-3. Copy the **public key** into `src-tauri/tauri.conf.json`:
+3. Copy the output **public key** into `src-tauri/tauri.conf.json`:
    ```json
    "plugins": {
      "updater": {
@@ -43,11 +43,7 @@ The built-in auto-updater verifies release binaries using minisign keypairs.
      }
    }
    ```
-4. Read your private key file and store its contents as the GitHub secret:
-   ```bash
-   cat ~/.tauri/aeio.key
-   ```
-   Save this as `TAURI_SIGNING_PRIVATE_KEY` in GitHub repo secrets.
+4. Store `~/.tauri/aeio.key` contents as `TAURI_SIGNING_PRIVATE_KEY` in GitHub repo secrets.
 
 ---
 
@@ -70,16 +66,34 @@ Once secrets and the updater public key are in place:
    git tag v0.1.0
    git push origin v0.1.0
    ```
-3. GitHub Actions will launch `.github/workflows/release.yml`, executing parallel runners:
-   - `macos-latest`: Builds universal Apple Silicon & Intel `.dmg` installer, signs with `APPLE_SIGNING_IDENTITY`, notarizes via `altool`/`notarytool`, and staples the ticket.
-   - `windows-latest`: Builds signed `.msi` Windows installer.
-4. The signed installers will be uploaded directly as assets to GitHub Releases under draft mode for your final check.
+3. GitHub Actions will launch `.github/workflows/release.yml`, executing a **4-target parallel matrix** plus a **`checksums`** aggregation job:
+   - `macos-aarch64` (`macos-latest`): Apple Silicon `.dmg`/`.app` installer.
+   - `macos-x86_64` (`macos-latest`): Intel `.dmg`/`.app` installer.
+   - `windows-x86_64` (`windows-latest`): Windows `.msi`/NSIS installer.
+   - `linux-x86_64` (`ubuntu-22.04`): Linux `.AppImage`/`.deb` packages.
+   - `checksums`: Aggregates per-platform SHA-256 fragments into **`SHA256SUMS.txt`**, uploads it as an artifact, and attaches it to the GitHub Release.
+4. All release bundles and `SHA256SUMS.txt` are uploaded to the GitHub Release. Signing secrets are optional so unsigned CI builds still succeed.
 
 ---
 
-## 5. Post-Download Signature Verification
+## 5. Post-Download Checksum & Signature Verification
 
-After downloading the generated release assets on a clean machine:
+Verify integrity first against the release's `SHA256SUMS.txt`:
+
+```bash
+# macOS
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+# Linux
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash <installer-file> -Algorithm SHA256
+Select-String -Path SHA256SUMS.txt -Pattern "<installer-file>" -SimpleMatch
+```
+
+After verifying checksums (for signed builds):
 
 ### macOS (`.app` / `.dmg`)
 Run the macOS code-signing validation utility:

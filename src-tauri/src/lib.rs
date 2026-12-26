@@ -5,30 +5,41 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{Builder as GlobalShortcutBuilder, ShortcutState};
 
+pub mod accessibility;
+pub mod capture;
 pub mod commands;
 pub mod keychain;
 pub mod memory;
 pub mod observability;
+pub mod permissions;
 pub mod safety;
+pub mod session;
 pub mod system_one;
 pub mod tools;
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = dotenvy::dotenv();
+    #[cfg(debug_assertions)]
+    {
+        let _ = dotenvy::dotenv();
+    }
+
+    let space_shortcut: tauri_plugin_global_shortcut::Shortcut = "CmdOrCtrl+Shift+Space"
+        .parse()
+        .expect("Failed to parse Space global shortcut");
+    let voice_shortcut: tauri_plugin_global_shortcut::Shortcut = "CmdOrCtrl+Shift+V"
+        .parse()
+        .expect("Failed to parse Voice global shortcut");
+    let inspect_shortcut: tauri_plugin_global_shortcut::Shortcut = "CmdOrCtrl+Shift+O"
+        .parse()
+        .expect("Failed to parse Inspect global shortcut");
+
     let global_shortcut_plugin = GlobalShortcutBuilder::new()
         .with_shortcuts(["CmdOrCtrl+Shift+Space", "CmdOrCtrl+Shift+V", "CmdOrCtrl+Shift+O"])
         .expect("Failed to parse global shortcuts")
-        .with_handler(|app, shortcut, event| {
+        .with_handler(move |app, shortcut, event| {
             if event.state() == ShortcutState::Pressed {
-                let shortcut_str = shortcut.to_string();
-                if shortcut_str.contains("Space") {
+                if shortcut == &space_shortcut {
                     if let Some(window) = app.get_webview_window("main") {
                         let is_visible = window.is_visible().unwrap_or(false);
                         if is_visible {
@@ -40,10 +51,10 @@ pub fn run() {
                             let _ = window.set_focus();
                         }
                     }
-                } else if shortcut_str.contains("V") || shortcut_str.contains("KeyV") {
+                } else if shortcut == &voice_shortcut {
                     let _ = crate::tools::notch::toggle_notch_window(app);
                     let _ = app.emit("open-voice-hud", ());
-                } else if shortcut_str.contains("O") || shortcut_str.contains("KeyO") {
+                } else if shortcut == &inspect_shortcut {
                     let _ = app.emit("inspect-screen", ());
                 }
             }
@@ -62,13 +73,27 @@ pub fn run() {
         .plugin(global_shortcut_plugin)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                api.prevent_close();
+                if window.label() == "main" {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
             }
         })
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             let memory_manager = memory::MemoryManager::new(&app_data_dir)?;
+            match memory_manager.db().load_computer_control_config() {
+                Ok(Some((enabled, allowlist))) => {
+                    safety::hydrate_computer_control_config(safety::ComputerControlConfig {
+                        enabled,
+                        allowlist,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[Aeio] Failed to load persisted computer control config: {}", e);
+                }
+            }
             app.manage(memory_manager);
             app.manage(observability::ErrorLogger::new());
 
@@ -181,14 +206,14 @@ pub fn run() {
                 let _ = window.set_focus();
             }
 
-            // Register kill switch app handle and start native background listener
+            // Register kill switch and Skydive session app handles, then start native background listener
             crate::safety::register_kill_switch_app_handle(app.handle().clone());
+            crate::session::register_session_app_handle(app.handle().clone());
             crate::safety::start_kill_switch_listener();
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             commands::ping,
             commands::add_memory,
             commands::list_memories,
@@ -239,6 +264,28 @@ pub fn run() {
             commands::execute_computer_action_with_audit,
             commands::list_audit_receipts,
             commands::get_audit_receipt,
+            commands::prune_audit_receipts,
+            commands::set_overlay_annotations,
+            commands::clear_overlay_annotations,
+            commands::set_virtual_cursor,
+            commands::set_overlay_interactive,
+            commands::check_permissions,
+            commands::request_permission,
+            commands::get_readiness_report,
+            commands::get_accessibility_tree,
+            commands::perform_accessibility_action,
+            commands::get_session_state,
+            commands::start_skydive_session,
+            commands::pause_skydive_session,
+            commands::resume_skydive_session,
+            commands::stop_skydive_session,
+            commands::set_skydive_options,
+            commands::issue_action_approval,
+            commands::list_capture_sources,
+            commands::start_screen_stream,
+            commands::stop_screen_stream,
+            commands::get_screen_stream_status,
+            commands::get_latest_frame,
             commands::system_one_evaluate,
             commands::judge_command_risk,
             commands::classify_user_task,

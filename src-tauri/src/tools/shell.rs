@@ -12,18 +12,39 @@ pub struct ShellOutput {
 pub fn is_destructive_command(command: &str) -> bool {
     let lower = command.trim().to_lowercase();
     let destructive_patterns = [
-        "rm ", "rm\t", "rmdir", "del ", "del\t", "erase ", "unlink ", "shred ",
+        "rm ", "rm\t", "/bin/rm", "/usr/bin/rm", "rm -fr", "rm -rf",
+        "rmdir", "del ", "del\t", "erase ", "unlink ", "shred ",
         "format ", "dd ", "mkfs", "fdisk", "parted", "wipefs", "srm ",
         "chmod -r", "chmod 777", "chown -r", "> /dev/", "> /etc/", "> /system/",
         ":(){ :|:& };:", "drop database", "drop table", "drop schema", "truncate table",
-        "git reset --hard", "git clean", "killall", "shutdown", "reboot", "halt"
+        "git reset --hard", "git clean", "killall", "shutdown", "reboot", "halt",
+        "shutil.rmtree",
     ];
 
-    destructive_patterns.iter().any(|&p| lower.contains(p))
+    if destructive_patterns.iter().any(|&p| lower.contains(p)) {
+        return true;
+    }
+
+    // Catch inline Python scripts invoking rmtree (e.g. `python -c "from shutil import rmtree; rmtree(...)"`)
+    let invokes_python = lower.contains("python ")
+        || lower.contains("python\t")
+        || lower.contains("python3 ")
+        || lower.contains("python3\t")
+        || lower.contains("/python");
+    if invokes_python && lower.contains("-c") && lower.contains("rmtree") {
+        return true;
+    }
+
+    false
 }
 
 pub fn run_shell_command(command: &str, cwd: Option<&str>) -> Result<ShellOutput, String> {
-    let is_destructive = is_destructive_command(command);
+    if is_destructive_command(command) {
+        return Err(format!(
+            "Command refused: destructive command detected and blocked from execution: {}",
+            command.trim()
+        ));
+    }
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -62,7 +83,7 @@ pub fn run_shell_command(command: &str, cwd: Option<&str>) -> Result<ShellOutput
         stdout,
         stderr,
         exit_code,
-        is_destructive,
+        is_destructive: false,
     })
 }
 
@@ -101,6 +122,11 @@ mod tests {
     #[test]
     fn test_destructive_command_detection() {
         assert!(is_destructive_command("rm -rf /tmp/test"));
+        assert!(is_destructive_command("rm -fr /tmp/test"));
+        assert!(is_destructive_command("/bin/rm -f /tmp/test"));
+        assert!(is_destructive_command("/usr/bin/rm /tmp/test"));
+        assert!(is_destructive_command("python -c \"import shutil; shutil.rmtree('/tmp/test')\""));
+        assert!(is_destructive_command("python3 -c 'from shutil import rmtree; rmtree(\".\")'"));
         assert!(is_destructive_command("del /f important.txt"));
         assert!(is_destructive_command("format C:"));
         assert!(is_destructive_command("dd if=/dev/zero of=/dev/sda"));
@@ -137,5 +163,17 @@ mod tests {
         let output = res.unwrap();
         assert_ne!(output.exit_code, 0);
         assert!(!output.stderr.is_empty());
+    }
+
+    #[test]
+    fn test_destructive_command_refused_without_execution() {
+        let marker = std::env::temp_dir().join(format!("aeio_destructive_guard_{}", std::process::id()));
+        let _ = std::fs::write(&marker, "keep");
+        let cmd = format!("/bin/rm -f {}", marker.display());
+        let res = run_shell_command(&cmd, None);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("destructive command"));
+        assert!(marker.exists(), "Destructive command must not execute");
+        let _ = std::fs::remove_file(&marker);
     }
 }

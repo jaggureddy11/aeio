@@ -23,6 +23,20 @@ export interface VoiceStoreState {
   setVadState: (energy: number, isSpeaking: boolean) => void;
 }
 
+let wakeWordUnsubscribe: (() => void) | null = null;
+let wakeEnergyUnsubscribe: (() => void) | null = null;
+
+function cleanupWakeListeners(): void {
+  if (wakeWordUnsubscribe) {
+    wakeWordUnsubscribe();
+    wakeWordUnsubscribe = null;
+  }
+  if (wakeEnergyUnsubscribe) {
+    wakeEnergyUnsubscribe();
+    wakeEnergyUnsubscribe = null;
+  }
+}
+
 export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
   isVoiceHUDOpen: false,
   activeMode: 'agent',
@@ -67,28 +81,25 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
     set({ vadEnergy: energy, vadSpeaking: isSpeaking }),
 
   setWakeWordEnabled: (enabled) => {
-    if (enabled) {
-      ambientWakeWordEngine
-        .start((event) => {
-          const tail = event.command?.trim() || null;
-          get().openVoiceHUD('agent', tail || undefined);
-        })
-        .catch(() => {});
+    cleanupWakeListeners();
+    globalVoiceEngine.stopWakeWordListener();
 
-      ambientWakeWordEngine.onEnergy((energyEvent) => {
+    if (enabled) {
+      wakeWordUnsubscribe = ambientWakeWordEngine.onWakeWord((event) => {
+        const tail = event.command?.trim() || null;
+        get().openVoiceHUD('agent', tail || undefined);
+      });
+
+      wakeEnergyUnsubscribe = ambientWakeWordEngine.onEnergy((energyEvent) => {
         set({
           vadEnergy: energyEvent.rms,
           vadSpeaking: energyEvent.isSpeaking,
         });
       });
 
-      globalVoiceEngine.startWakeWordListener((tail) => {
-        const cmd = tail?.trim() || null;
-        get().openVoiceHUD('agent', cmd || undefined);
-      });
+      ambientWakeWordEngine.start().catch(() => {});
     } else {
       ambientWakeWordEngine.stop();
-      globalVoiceEngine.stopWakeWordListener();
       set({ vadEnergy: 0, vadSpeaking: false });
     }
     set({ wakeWordEnabled: enabled });

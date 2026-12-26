@@ -65,9 +65,9 @@ pub fn get_active_window() -> Result<ActiveWindowInfo, String> {
             $hwnd = [WinUtil]::GetForegroundWindow()
             $sb = New-Object System.Text.StringBuilder 256
             [void][WinUtil]::GetWindowText($hwnd, $sb, $sb.Capacity)
-            $pid = 0
-            [void][WinUtil]::GetWindowThreadProcessId($hwnd, [ref]$pid)
-            $p = Get-Process -Id $pid -ErrorAction SilentlyContinue
+            $procId = 0
+            [void][WinUtil]::GetWindowThreadProcessId($hwnd, [ref]$procId)
+            $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
             $appName = if ($p) { $p.ProcessName } else { "Unknown" }
             "$appName|||$($sb.ToString())"
         "#;

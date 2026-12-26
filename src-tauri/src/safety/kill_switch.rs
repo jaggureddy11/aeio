@@ -120,6 +120,11 @@ pub fn is_halt_triggered() -> bool {
     EMERGENCY_HALT.load(Ordering::SeqCst)
 }
 
+/// Alias for `is_halt_triggered()` for ergonomic checks across automation tools.
+pub fn is_halt_active() -> bool {
+    is_halt_triggered()
+}
+
 /// Registers the Tauri AppHandle for event emission.
 pub fn register_kill_switch_app_handle(app: AppHandle) {
     let _ = APP_HANDLE.set(app);

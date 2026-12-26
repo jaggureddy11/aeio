@@ -233,10 +233,9 @@ export async function executeMatchedUiCommand(cmd: UiCommandMatch): Promise<Auto
     }
 
     case 'click': {
-      // Direct click command placeholder
       return {
-        success: true,
-        message: `Clicked element "${cmd.what}"`,
+        success: false,
+        message: `Direct click command for "${cmd.what || 'element'}" is not implemented in the fast-path UI dispatcher. Use gui_click with coordinates or visual grounding instead.`,
         action_type: 'click',
         payload: cmd.what,
       };

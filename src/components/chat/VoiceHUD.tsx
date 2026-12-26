@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
+  Mic,
   MicOff,
   Volume2,
   Sparkles,
@@ -23,6 +24,14 @@ import {
 import { executeDictation, DictationTone } from '../../lib/voice/dictationEngine';
 import { executeInPlaceRewrite } from '../../lib/voice/editSelectionEngine';
 import { globalAutonomousRunner } from '../../lib/agent/autonomousAgent';
+import { globalUndoStack } from '../../lib/safety/undoStack';
+import { globalSkillStore } from '../../lib/agent/skillStore';
+import { executeAgentTool } from '../../lib/agent/toolRegistry';
+import { globalBargeInController } from '../../lib/voice/bargeInController';
+import {
+  globalRealtimeDuplexSession,
+  type RealtimeSessionState,
+} from '../../lib/voice/realtimeSession';
 import { useChatStore } from '../../stores/chatStore';
 import { useVoiceStore } from '../../stores/voiceStore';
 
@@ -53,14 +62,67 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
   const [pendingApproval, setPendingApproval] = useState<PendingActionApproval | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [customCommand, setCustomCommand] = useState('');
+  const [duplexState, setDuplexState] = useState<RealtimeSessionState>(() =>
+    globalRealtimeDuplexSession.getState()
+  );
 
   const sendMessage = useChatStore((state) => state.sendMessage);
   const { wakeWordEnabled, toggleWakeWord } = useVoiceStore();
   const currentModeRef = useRef<VoiceHUDMode>(mode);
   currentModeRef.current = mode;
+  const isDuplexActive = duplexState.status === 'live' || duplexState.status === 'connecting';
+  const isDuplexActiveRef = useRef<boolean>(isDuplexActive);
+  isDuplexActiveRef.current = isDuplexActive;
+
+  useEffect(() => {
+    const unsub = globalRealtimeDuplexSession.subscribe(setDuplexState);
+    return () => {
+      unsub();
+      globalRealtimeDuplexSession.stop();
+    };
+  }, []);
+
+  const handleClose = useCallback(() => {
+    globalRealtimeDuplexSession.stop();
+    onClose();
+  }, [onClose]);
+
+  const handleToggleDuplex = useCallback(async () => {
+    const current = globalRealtimeDuplexSession.getState();
+    if (current.status === 'live' || current.status === 'connecting') {
+      globalRealtimeDuplexSession.stop();
+      if (isOpen) {
+        globalVoiceEngine.startListening();
+      }
+      return;
+    }
+
+    globalVoiceEngine.stopListening();
+    setFeedback(null);
+    await globalRealtimeDuplexSession.start();
+  }, [isOpen]);
 
   const processCommand = useCallback(
-    async (text: string) => {
+    async (text: string, source: 'voice' | 'text' = 'voice') => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+
+      // Notify barge-in coordinator if speech or text interrupts active TTS or running tasks
+      if (source === 'text') {
+        globalBargeInController.onUserTextSubmitted(trimmed);
+      } else if (
+        globalBargeInController.isAssistantSpeaking() ||
+        globalBargeInController.isTaskActive()
+      ) {
+        globalBargeInController.triggerBargeIn('voice_speech', { text: trimmed });
+      } else {
+        globalBargeInController.appendTurn({
+          source: 'voice',
+          role: 'user',
+          text: trimmed,
+        });
+      }
+
       setVoiceState('processing');
       const activeMode = currentModeRef.current;
 
@@ -68,7 +130,7 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
         // MODE 1: VoiceOS System-Wide Dictation
         if (activeMode === 'dictation') {
           setFeedback('Polishing spoken transcript...');
-          const dictationResult = await executeDictation(text, {
+          const dictationResult = await executeDictation(trimmed, {
             polishWithAI: true,
             tone: dictationTone,
             autoInject: true,
@@ -96,8 +158,8 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
 
         // MODE 2: VoiceOS In-Place Selection Rewrite
         if (activeMode === 'rewrite') {
-          setFeedback(`Capturing selection and applying "${text}"...`);
-          const rewriteResult = await executeInPlaceRewrite(text);
+          setFeedback(`Capturing selection and applying "${trimmed}"...`);
+          const rewriteResult = await executeInPlaceRewrite(trimmed);
 
           if (rewriteResult.success) {
             setFeedback(`Selection updated in active app!`);
@@ -120,8 +182,47 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
         }
 
         // MODE 3: JARVIS Autonomous Agent Mode
+        // 0a. Zero-AI-cost undo interception ("undo that" / "undo last")
+        const normalizedCmd = trimmed.toLowerCase().replace(/[.!?]+$/, '');
+        if (
+          normalizedCmd === 'undo that' ||
+          normalizedCmd === 'undo last' ||
+          normalizedCmd === 'undo last action'
+        ) {
+          const undoRes = await globalUndoStack.undoLast();
+          setFeedback(undoRes.message);
+          setVoiceState('speaking');
+          speakJARVISFeedback(undoRes.message, () => {
+            setVoiceState('idle');
+          });
+          return;
+        }
+
+        // 0b. Zero-token learned-skill replay matching
+        const matchedSkill = globalSkillStore.matchTrigger(trimmed);
+        if (matchedSkill) {
+          setFeedback(
+            `Replaying skill "${matchedSkill.name}" (${matchedSkill.steps.length} step${matchedSkill.steps.length === 1 ? '' : 's'}, 0 tokens)...`
+          );
+          setActiveStepText(`Skill: ${matchedSkill.name}`);
+          const replayRes = await globalSkillStore.replaySkill(matchedSkill.id, async (step) => {
+            setActiveStepText(`Skill [${matchedSkill.name}]: ${step.label || step.tool}`);
+            return await executeAgentTool(step.tool, step.args);
+          });
+          setActiveStepText(null);
+          const replayMsg = replayRes.error
+            ? `Skill "${matchedSkill.name}" stopped at "${replayRes.failedStep?.label || replayRes.failedStep?.tool}": ${replayRes.error}`
+            : `Replayed skill "${matchedSkill.name}" (${replayRes.completedSteps}/${matchedSkill.steps.length} steps, 0 tokens).`;
+          setFeedback(replayMsg);
+          setVoiceState('speaking');
+          speakJARVISFeedback(replayMsg, () => {
+            setVoiceState('idle');
+          });
+          return;
+        }
+
         // 1. Attempt sub-millisecond fast-path intent match (<1ms)
-        const fastResult = await matchAndExecuteFastAction(text);
+        const fastResult = await matchAndExecuteFastAction(trimmed);
 
         if (fastResult && fastResult.handledDeterministically) {
           setFeedback(fastResult.feedbackText);
@@ -217,10 +318,19 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
     [dictationTone, isOpen, sendMessage]
   );
 
+  // Keep global barge-in controller synced with live speaking / task states
+  useEffect(() => {
+    globalBargeInController.setAssistantSpeaking(voiceState === 'speaking');
+    globalBargeInController.setTaskActive(voiceState === 'processing');
+  }, [voiceState]);
+
   useEffect(() => {
     if (!isOpen) {
+      globalRealtimeDuplexSession.stop();
       globalVoiceEngine.stopListening();
       globalAutonomousRunner.cancel();
+      globalBargeInController.setAssistantSpeaking(false);
+      globalBargeInController.setTaskActive(false);
       setTranscript('');
       setFeedback(null);
       setActiveStepText(null);
@@ -237,10 +347,15 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
     });
 
     const unsubTranscript = globalVoiceEngine.onTranscript(async (text, isFinal) => {
+      if (isDuplexActiveRef.current) return;
       setTranscript(text);
 
+      if (!isFinal && text.trim().length > 0 && globalBargeInController.isAssistantSpeaking()) {
+        globalBargeInController.triggerBargeIn('voice_speech', { text });
+      }
+
       if (isFinal && text.trim().length > 0) {
-        await processCommand(text);
+        await processCommand(text, 'voice');
       }
     });
 
@@ -249,7 +364,7 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
     if (pendingCmd && pendingCmd.trim().length > 0) {
       setTranscript(pendingCmd);
       processCommand(pendingCmd);
-    } else {
+    } else if (!isDuplexActiveRef.current) {
       globalVoiceEngine.startListening();
     }
 
@@ -264,6 +379,18 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
   if (!isOpen) return null;
 
   const isListening = voiceState === 'listening';
+  const duplexButtonTitle =
+    duplexState.status === 'live'
+      ? 'Live Duplex connected (click to stop)'
+      : duplexState.status === 'connecting'
+      ? 'Connecting Live Duplex...'
+      : duplexState.error
+      ? duplexState.error
+      : 'Start Live Duplex real-time voice';
+  const displayedTranscript =
+    duplexState.status === 'live' && duplexState.lastTranscript
+      ? duplexState.lastTranscript
+      : transcript;
 
   // Floating Mini Notch (Ambient Top Pill Mode)
   if (isDocked) {
@@ -275,9 +402,14 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
         onClick={() => setIsDocked(false)}
       >
         <div className="mini-notch-indicator">
-          <span className={`voice-hud-dot ${isListening ? 'pulsing' : ''}`} />
+          <span
+            className={`voice-hud-dot ${isListening || duplexState.status === 'live' ? 'pulsing' : ''}`}
+            style={duplexState.status === 'live' ? { background: '#22c55e' } : undefined}
+          />
           <span className="mini-notch-title">
-            {mode === 'dictation'
+            {duplexState.status === 'live'
+              ? 'Live Duplex'
+              : mode === 'dictation'
               ? 'VoiceOS Dictation'
               : mode === 'rewrite'
               ? 'VoiceOS Rewriter'
@@ -288,8 +420,8 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
         <div className="mini-notch-center">
           {activeStepText ? (
             <span className="mini-notch-status">{activeStepText}</span>
-          ) : transcript ? (
-            <span className="mini-notch-status">"{transcript}"</span>
+          ) : displayedTranscript ? (
+            <span className="mini-notch-status">"{displayedTranscript}"</span>
           ) : (
             <div className="mini-notch-waveform">
               <span className="bar bar-1" />
@@ -314,7 +446,7 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
           <button
             type="button"
             className="mini-notch-btn"
-            onClick={onClose}
+            onClick={handleClose}
             title="Close"
             aria-label="Close"
           >
@@ -327,7 +459,7 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
 
   // Expanded Liquid Glass HUD Modal
   return (
-    <div className="voice-hud-backdrop" onClick={onClose}>
+    <div className="voice-hud-backdrop" onClick={handleClose}>
       <div
         className={`voice-hud-card ${voiceState}`}
         onClick={(e) => e.stopPropagation()}
@@ -337,11 +469,63 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
         {/* Top Header */}
         <div className="voice-hud-header">
           <div className="voice-hud-badge">
-            <span className={`voice-hud-dot ${isListening ? 'pulsing' : ''}`} />
+            <span
+              className={`voice-hud-dot ${isListening || duplexState.status === 'live' ? 'pulsing' : ''}`}
+              style={duplexState.status === 'live' ? { background: '#22c55e' } : undefined}
+            />
             <span>JARVIS VoiceOS Automation</span>
           </div>
 
           <div className="voice-hud-header-actions">
+            <button
+              type="button"
+              className={`voice-hud-action-btn ${isDuplexActive ? 'active' : ''}`}
+              onClick={handleToggleDuplex}
+              title={duplexButtonTitle}
+              aria-label="Toggle Live Duplex"
+              aria-pressed={duplexState.status === 'live'}
+              style={
+                duplexState.status === 'live'
+                  ? {
+                      background: 'rgba(34, 197, 94, 0.16)',
+                      color: '#4ade80',
+                      border: '1px solid rgba(34, 197, 94, 0.35)',
+                      padding: '4px 8px',
+                    }
+                  : duplexState.status === 'error'
+                  ? {
+                      background: 'rgba(239, 68, 68, 0.14)',
+                      color: '#f87171',
+                      border: '1px solid rgba(239, 68, 68, 0.32)',
+                      padding: '4px 8px',
+                    }
+                  : {
+                      border: '1px solid rgba(255, 255, 255, 0.1)',
+                      padding: '4px 8px',
+                    }
+              }
+            >
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  display: 'inline-block',
+                  background:
+                    duplexState.status === 'live'
+                      ? '#22c55e'
+                      : duplexState.status === 'connecting'
+                      ? '#f59e0b'
+                      : duplexState.status === 'error'
+                      ? '#ef4444'
+                      : '#717680',
+                  marginRight: 5,
+                }}
+              />
+              <span className="wake-word-label" style={{ marginLeft: 0 }}>
+                {duplexState.status === 'connecting' ? 'Connecting...' : 'Live Duplex'}
+              </span>
+            </button>
             <button
               type="button"
               className={`voice-hud-action-btn ${wakeWordEnabled ? 'active' : ''}`}
@@ -364,13 +548,83 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
             <button
               type="button"
               className="voice-hud-close"
-              onClick={onClose}
+              onClick={handleClose}
               aria-label="Close voice HUD"
             >
               <X size={15} />
             </button>
           </div>
         </div>
+
+        {/* Live Duplex Status / Error Banner */}
+        {duplexState.status === 'live' && (
+          <div
+            role="status"
+            style={{
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '6px 10px',
+              marginBottom: 10,
+              borderRadius: 10,
+              background: 'rgba(34, 197, 94, 0.08)',
+              border: '1px solid rgba(34, 197, 94, 0.28)',
+              fontSize: 11,
+              color: '#86efac',
+            }}
+          >
+            <span>
+              Live Duplex ·{' '}
+              {duplexState.provider === 'gemini_live' ? 'Gemini Live' : 'OpenAI Realtime'}
+              {duplexState.isMuted ? ' (Muted)' : ''}
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="voice-hud-action-btn"
+                onClick={() => globalRealtimeDuplexSession.setMuted(!duplexState.isMuted)}
+                title={duplexState.isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                aria-label={duplexState.isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                style={{ color: duplexState.isMuted ? '#f87171' : '#86efac', padding: '2px 6px' }}
+              >
+                {duplexState.isMuted ? <MicOff size={12} /> : <Mic size={12} />}
+              </button>
+              <button
+                type="button"
+                className="voice-hud-action-btn"
+                onClick={() => globalRealtimeDuplexSession.interrupt()}
+                title="Interrupt assistant speech"
+                style={{ color: '#e5e7eb', fontSize: 10, padding: '2px 6px' }}
+              >
+                Interrupt
+              </button>
+            </div>
+          </div>
+        )}
+        {duplexState.error && (
+          <div
+            role="alert"
+            style={{
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 7,
+              padding: '7px 10px',
+              marginBottom: 10,
+              borderRadius: 10,
+              background: 'rgba(239, 68, 68, 0.1)',
+              border: '1px solid rgba(239, 68, 68, 0.3)',
+              fontSize: 11,
+              color: '#fca5a5',
+              textAlign: 'left',
+            }}
+          >
+            <AlertTriangle size={13} style={{ flexShrink: 0, color: '#f87171' }} />
+            <span>{duplexState.error}</span>
+          </div>
+        )}
 
         {/* Mode Selector Pill Bar */}
         <div className="voice-hud-mode-bar" role="tablist" aria-label="Operating Mode">
@@ -435,8 +689,12 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
         <div className="voice-hud-orb-container">
           <button
             type="button"
-            className={`voice-hud-orb ${voiceState}`}
+            className={`voice-hud-orb ${duplexState.status === 'live' && !duplexState.isMuted ? 'listening' : voiceState}`}
             onClick={() => {
+              if (duplexState.status === 'live') {
+                globalRealtimeDuplexSession.setMuted(!duplexState.isMuted);
+                return;
+              }
               if (isListening) {
                 globalVoiceEngine.stopListening();
               } else {
@@ -444,9 +702,25 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
                 globalVoiceEngine.startListening();
               }
             }}
-            title={isListening ? 'Click to pause listening' : 'Click to start listening'}
+            title={
+              duplexState.status === 'live'
+                ? duplexState.isMuted
+                  ? 'Click to unmute Live Duplex'
+                  : 'Click to mute Live Duplex'
+                : isListening
+                ? 'Click to pause listening'
+                : 'Click to start listening'
+            }
           >
-            {isListening ? (
+            {duplexState.status === 'live' && !duplexState.isMuted ? (
+              <div className="voice-waveform">
+                <span className="bar bar-1" />
+                <span className="bar bar-2" />
+                <span className="bar bar-3" />
+                <span className="bar bar-4" />
+                <span className="bar bar-5" />
+              </div>
+            ) : isListening ? (
               <div className="voice-waveform">
                 <span className="bar bar-1" />
                 <span className="bar bar-2" />
@@ -507,8 +781,8 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
               <span className="step-pulsing-dot" />
               <span>{activeStepText}</span>
             </div>
-          ) : transcript ? (
-            <p className="voice-hud-transcript">"{transcript}"</p>
+          ) : displayedTranscript ? (
+            <p className="voice-hud-transcript">"{displayedTranscript}"</p>
           ) : (
             <div>
               <p className="voice-hud-placeholder">
@@ -644,7 +918,11 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
               const cmd = customCommand.trim();
               setCustomCommand('');
               setTranscript(cmd);
-              processCommand(cmd);
+              if (duplexState.status === 'live') {
+                globalRealtimeDuplexSession.sendText(cmd);
+              } else {
+                processCommand(cmd, 'text');
+              }
             }
           }}
         >

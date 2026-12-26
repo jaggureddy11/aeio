@@ -115,7 +115,10 @@ pub const HARD_BLOCKLIST_TERMINALS_AND_EDITORS: &[&str] = &[
 ];
 
 /// Combined hard blocklist for backwards compatibility and direct enumeration.
+/// Kept in parity with `HARD_BLOCKLIST_SYSTEM_AND_AUTH` and `HARD_BLOCKLIST_TERMINALS_AND_EDITORS`.
+/// Prefer calling `is_hard_blocked()` which enforces both lists plus heuristic tokens.
 pub const HARD_BLOCKLIST: &[&str] = &[
+    // System & Auth (mirrors HARD_BLOCKLIST_SYSTEM_AND_AUTH)
     "com.apple.systempreferences",
     "com.apple.systemsettings",
     "com.apple.keychainaccess",
@@ -127,10 +130,83 @@ pub const HARD_BLOCKLIST: &[&str] = &[
     "com.dashlane.dashlane",
     "com.lastpass.lastpass",
     "com.enpass.enpass",
+    // Terminals & Editors (mirrors HARD_BLOCKLIST_TERMINALS_AND_EDITORS)
     "com.apple.terminal",
     "com.googlecode.iterm2",
+    "iterm2",
+    "iterm",
+    "terminal",
+    "terminal.app",
+    "alacritty",
+    "org.alacritty",
+    "kitty",
+    "net.kovidgoyal.kitty",
+    "wezterm",
+    "com.github.wez.wezterm",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "windowsterminal",
+    "microsoft.windowsterminal",
+    "microsoft.windowsterminalpreview",
+    "wt.exe",
+    "wt",
+    "powershell.exe",
+    "powershell",
+    "pwsh.exe",
+    "pwsh",
+    "cmd.exe",
+    "cmd",
+    "gnome-terminal",
+    "org.gnome.terminal",
+    "konsole",
+    "org.kde.konsole",
+    "xterm",
+    "terminator",
+    "tilix",
+    "com.gexperts.tilix",
+    "rxvt",
+    "urxvt",
+    "foot",
     "com.microsoft.vscode",
+    "com.microsoft.vscodeinsiders",
+    "code",
+    "code.exe",
+    "vscodium",
+    "com.vscodium",
+    "com.visualstudio.code",
+    "com.visualstudio.code.oss",
+    "com.todesktop.230313mzl4w4u92",
+    "cursor",
+    "cursor.exe",
+    "com.cursor",
     "dev.zed.zed",
+    "dev.zed.zed-preview",
+    "zed",
+    "zed.exe",
+    "com.jetbrains.intellij",
+    "com.jetbrains.intellij.ce",
+    "com.jetbrains.pycharm",
+    "com.jetbrains.pycharm.ce",
+    "com.jetbrains.webstorm",
+    "com.jetbrains.rider",
+    "com.jetbrains.clion",
+    "com.jetbrains.goland",
+    "com.jetbrains.rubymine",
+    "com.jetbrains.datagrip",
+    "com.jetbrains.phpstorm",
+    "com.jetbrains.rustrover",
+    "com.jetbrains.fleet",
+    "idea",
+    "pycharm",
+    "webstorm",
+    "rider",
+    "clion",
+    "goland",
+    "rubymine",
+    "datagrip",
+    "phpstorm",
+    "rustrover",
+    "fleet",
 ];
 
 /// Known web browser bundle identifiers requiring elevated user confirmation warnings.
@@ -299,6 +375,28 @@ pub fn get_config() -> ComputerControlConfig {
     get_cell().read().unwrap().clone()
 }
 
+/// Returns a cloned snapshot of the current computer control configuration.
+pub fn get_config_snapshot() -> ComputerControlConfig {
+    get_config()
+}
+
+/// Replaces the in-memory computer control configuration on startup.
+/// Normalizes bundle identifiers, deduplicates entries, and strips any hard-blocked
+/// applications as defense-in-depth against tampered persisted state.
+pub fn hydrate_computer_control_config(config: ComputerControlConfig) {
+    let mut sanitized_allowlist = Vec::new();
+    for bundle_id in config.allowlist {
+        let cleaned = bundle_id.trim().to_lowercase();
+        if !cleaned.is_empty() && !is_hard_blocked(&cleaned) && !sanitized_allowlist.contains(&cleaned) {
+            sanitized_allowlist.push(cleaned);
+        }
+    }
+
+    let mut current = get_cell().write().unwrap();
+    current.enabled = config.enabled;
+    current.allowlist = sanitized_allowlist;
+}
+
 /// Sets the master toggle for computer control.
 pub fn set_master_toggle(enabled: bool) {
     let mut config = get_cell().write().unwrap();
@@ -464,5 +562,27 @@ mod tests {
 
         remove_bundle_from_allowlist("com.apple.calculator");
         assert!(get_config().allowlist.is_empty());
+    }
+
+    #[test]
+    fn test_hard_blocklist_reconciled() {
+        for entry in HARD_BLOCKLIST_SYSTEM_AND_AUTH {
+            assert!(
+                HARD_BLOCKLIST.contains(entry),
+                "HARD_BLOCKLIST missing system/auth entry: {}",
+                entry
+            );
+        }
+        for entry in HARD_BLOCKLIST_TERMINALS_AND_EDITORS {
+            assert!(
+                HARD_BLOCKLIST.contains(entry),
+                "HARD_BLOCKLIST missing terminal/editor entry: {}",
+                entry
+            );
+        }
+        assert_eq!(
+            HARD_BLOCKLIST.len(),
+            HARD_BLOCKLIST_SYSTEM_AND_AUTH.len() + HARD_BLOCKLIST_TERMINALS_AND_EDITORS.len()
+        );
     }
 }

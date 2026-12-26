@@ -55,6 +55,7 @@ import {
   verifyPageState,
 } from './tools/visualBrowserTool';
 import { globalMcpManager } from '../mcp/mcpClient';
+import { chatWithActiveProvider } from '../providers/providerRegistry';
 import { searxngSearchService } from './tools/searxngSearch';
 import { executePuppeteerAction } from './tools/puppeteerTool';
 
@@ -838,7 +839,6 @@ export async function executeAgentTool(toolName: string, args: Record<string, an
     case 'rewrite_selection_in_place': {
       const instruction = args.instruction || args.prompt || '';
       return await rewriteSelectionInPlace(instruction, async (selected, instr) => {
-        const { chatWithActiveProvider } = await import('../providers/providerRegistry');
         const res = await chatWithActiveProvider([
           {
             role: 'system',
@@ -1174,18 +1174,6 @@ export async function executeAgentTool(toolName: string, args: Record<string, an
         action: 'search',
         query: args.query || args.search || args.q || '',
         engine: args.engine || 'duckduckgo',
-        outputPath: args.outputPath || args.output || args.path || args.file,
-        headless: args.headless !== false,
-        timeout: args.timeout,
-      });
-    }
-
-    case 'puppeteer_action': {
-      return await executePuppeteerAction({
-        action: args.action || 'screenshot',
-        url: args.url || args.link,
-        query: args.query || args.search,
-        selector: args.selector,
         outputPath: args.outputPath || args.output || args.path || args.file,
         headless: args.headless !== false,
         timeout: args.timeout,

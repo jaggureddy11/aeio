@@ -1,5 +1,5 @@
 import { ChatOptions, LLMProvider, ProviderMessage } from './types';
-import { geminiProvider } from './gemini';
+import { DEFAULT_GEMINI_MODEL, geminiProvider } from './gemini';
 import { claudeProvider } from './claude';
 import { openAIProvider } from './openai';
 import { qwenCoderProvider } from './qwenCoder';
@@ -8,6 +8,7 @@ import { aeioFreeProvider } from './aeioFree';
 import { bedrockProvider, resolveBedrockCredentials } from './bedrock';
 import { getApiKey, classifyUserTask as ipcClassifyUserTask } from '../ipc';
 import { useSettingsStore } from '../../stores/settingsStore';
+import { globalCostGuard, maskSensitiveText } from '../safety/privacyRetention';
 import { routeUserIntent } from '../systemOne/intentRouting';
 
 export type TaskType =
@@ -298,7 +299,7 @@ export async function orchestrateChat(
       cloudCandidates.push({
         provider: geminiProvider,
         apiKey: keys.geminiKey,
-        model: 'gemini-2.0-flash',
+        model: DEFAULT_GEMINI_MODEL,
         isLocal: false,
       });
     }
@@ -315,7 +316,7 @@ export async function orchestrateChat(
       cloudCandidates.push({
         provider: geminiProvider,
         apiKey: keys.geminiKey,
-        model: 'gemini-2.0-flash',
+        model: DEFAULT_GEMINI_MODEL,
         isLocal: false,
       });
     }
@@ -362,16 +363,22 @@ export async function orchestrateChat(
       isLocal: false,
     });
     candidates.push(...cloudFallbackList.filter((c) => c.provider.id !== 'bedrock'));
-  } else if (settings.activeProvider === 'claude' && keys.claudeKey) {
-    // Explicit Claude selection
+  } else if (settings.activeProvider === 'claude') {
+    if (!keys.claudeKey) {
+      throw new Error('Anthropic Claude API key is missing. Please add your Claude API key in Settings or select a different provider.');
+    }
     candidates.push({ provider: claudeProvider, apiKey: keys.claudeKey, model: 'claude-3-5-sonnet-20241022', isLocal: false });
     candidates.push(...cloudFallbackList.filter((c) => c.provider.id !== 'claude'));
-  } else if (settings.activeProvider === 'gemini' && keys.geminiKey) {
-    // Explicit Gemini selection
-    candidates.push({ provider: geminiProvider, apiKey: keys.geminiKey, model: 'gemini-2.0-flash', isLocal: false });
+  } else if (settings.activeProvider === 'gemini') {
+    if (!keys.geminiKey) {
+      throw new Error('Google Gemini API key is missing. Please add your Gemini API key in Settings or select a different provider.');
+    }
+    candidates.push({ provider: geminiProvider, apiKey: keys.geminiKey, model: DEFAULT_GEMINI_MODEL, isLocal: false });
     candidates.push(...cloudFallbackList.filter((c) => c.provider.id !== 'gemini'));
-  } else if (settings.activeProvider === 'openai' && keys.openAIKey) {
-    // Explicit OpenAI selection
+  } else if (settings.activeProvider === 'openai') {
+    if (!keys.openAIKey) {
+      throw new Error('OpenAI API key is missing. Please add your OpenAI API key in Settings or select a different provider.');
+    }
     candidates.push({ provider: openAIProvider, apiKey: keys.openAIKey, model: 'gpt-4o', isLocal: false });
     candidates.push(...cloudFallbackList.filter((c) => c.provider.id !== 'openai'));
   } else if (settings.activeProvider === 'aeio-free') {
@@ -381,25 +388,67 @@ export async function orchestrateChat(
     // When explicitly selected, use local providers
     candidates.push(...localCandidates);
   } else {
-    // Production Cloud Priority (auto, bedrock, claude, gemini, openai, aeio-free): Cloud only, no slow local CPU fallbacks
+    // Production Cloud Priority (auto): Cloud only, no slow local CPU fallbacks
     candidates.push(...cloudFallbackList);
   }
 
   let lastError: Error | null = null;
+  let costGuardError: Error | null = null;
+
+  // Build execution queue so CostGuard blocks can seamlessly fall back to local Ollama
+  const queue: ProviderCandidate[] = [...candidates];
+  const attemptedLocalIds = new Set<string>();
+  let localFallbackQueued = false;
 
   // Try candidates in order with automatic failover
-  for (const candidate of candidates) {
+  for (let i = 0; i < queue.length; i += 1) {
+    const candidate = queue[i];
+
+    if (!candidate.isLocal) {
+      const costStatus = globalCostGuard.checkCanCallCloud(0.005);
+      if (costStatus.state === 'local_only_blocked' || costStatus.state === 'exceeded') {
+        costGuardError = new Error(
+          costStatus.state === 'local_only_blocked'
+            ? '$0 Local-Only lock is active (maxSessionUsd = $0.00). Cloud API calls are blocked; configure a spend cap above $0 or start local Ollama.'
+            : `Cloud spend cap reached: ${costStatus.message || 'Session cost limit exceeded.'} Start local Ollama or raise the session cap in Settings.`
+        );
+        lastError = costGuardError;
+        if (!localFallbackQueued) {
+          localFallbackQueued = true;
+          for (const local of localCandidates) {
+            if (!attemptedLocalIds.has(local.provider.id)) {
+              queue.push(local);
+            }
+          }
+        }
+        continue;
+      }
+    } else {
+      attemptedLocalIds.add(candidate.provider.id);
+    }
+
     try {
       const systemPrompt = options?.systemPrompt || '';
+      const outboundMessages = candidate.isLocal
+        ? messages
+        : messages.map((m) => ({
+            ...m,
+            content: maskSensitiveText(m.content).masked,
+          }));
+      const outboundSystemPrompt = candidate.isLocal
+        ? systemPrompt
+        : systemPrompt
+        ? maskSensitiveText(systemPrompt).masked
+        : '';
 
       const mergedOptions: ChatOptions = {
         ...options,
         apiKey: candidate.apiKey,
         model: candidate.model,
-        systemPrompt: systemPrompt || undefined,
+        systemPrompt: outboundSystemPrompt || undefined,
       };
 
-      const content = await candidate.provider.chat(messages, mergedOptions);
+      const content = await candidate.provider.chat(outboundMessages, mergedOptions);
 
       // Return result with orchestrator metadata
       return {
@@ -417,5 +466,5 @@ export async function orchestrateChat(
     }
   }
 
-  throw lastError || new Error('All AI providers and local fallback options failed to respond.');
+  throw costGuardError || lastError || new Error('All AI providers and local fallback options failed to respond.');
 }

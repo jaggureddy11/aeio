@@ -31,6 +31,7 @@ import { globalProactiveHeartbeat } from '../../lib/agent/proactiveHeartbeat';
 import { inspectActiveScreen } from '../../lib/vision/screenInspector';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { useChatStore } from '../../stores/chatStore';
+import { SkydiveControlStrip } from '../safety/SkydiveControlStrip';
 import {
   hideNotchWindow,
   resizeNotchWindow,
@@ -45,11 +46,13 @@ import {
   mediaControl,
   lockScreen,
   manageActiveWindow,
+  rewriteSelectionInPlace,
   HardwareTelemetryInfo,
   PowerStatusInfo,
   WindowContextInfo,
   VolumeStatus,
 } from '../../lib/ipc';
+import { chatWithActiveProvider } from '../../lib/providers/providerRegistry';
 
 export const DynamicIslandNotchWindow: React.FC = () => {
   const [isExpanded, setIsExpanded] = useState(false);
@@ -241,9 +244,7 @@ export const DynamicIslandNotchWindow: React.FC = () => {
   const handleRewriteSelection = async () => {
     try {
       setFeedback('Rewriting selection...');
-      const { rewriteSelectionInPlace } = await import('../../lib/ipc');
       await rewriteSelectionInPlace('rewrite professionally and fix grammar', async (selected, instr) => {
-        const { chatWithActiveProvider } = await import('../../lib/providers/providerRegistry');
         const out = await chatWithActiveProvider([
           {
             role: 'system',
@@ -588,6 +589,9 @@ export const DynamicIslandNotchWindow: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {/* 1b. Skydive Real-Time Control Strip (Do/Guide, Default/Fastest, Steer) */}
+              <SkydiveControlStrip compact />
 
               {/* 2. Native System Media & Audio Controls */}
               <div className="dynamic-island-media-bar">
