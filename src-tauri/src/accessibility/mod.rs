@@ -116,6 +116,438 @@ pub(crate) fn clean_opt_text(opt: Option<String>) -> Option<String> {
         .map(|s| truncate_text(&s, MAX_VALUE_CHARS))
 }
 
+/// Returns true if an accessibility role represents a password / secure text entry field
+/// whose pixels must be redacted before any screenshot is sent or saved.
+pub fn is_secure_field_role(role: &str) -> bool {
+    let lower = role.trim().to_lowercase();
+    lower == "axsecuretextfield"
+        || lower == "password text"
+        || lower == "password"
+        || lower.contains("securetext")
+}
+
+/// Maximum depth for the dedicated secure-field-only scanner (independent of the
+/// general 400-element tree snapshot cap).
+pub const SECURE_FIELD_SCAN_MAX_DEPTH: usize = 40;
+/// Maximum nodes visited by the dedicated secure-field-only scanner before
+/// marking a window truncated/unverified.
+pub const SECURE_FIELD_SCAN_MAX_NODES: usize = 15_000;
+
+/// Logical-point rectangle in global desktop coordinates (top-left origin).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct WindowRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WindowRect {
+    pub fn is_valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
+/// Visible on-screen window entry ordered front-to-back (`z_order = 0` is topmost).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VisibleWindowInfo {
+    pub window_id: u32,
+    pub pid: i32,
+    pub bundle_id: Option<String>,
+    pub bounds: WindowRect,
+    pub layer: i32,
+    pub z_order: usize,
+}
+
+/// Result of the dedicated secure-field scan for a single visible window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecureScanResult {
+    pub secure_rects: Vec<WindowRect>,
+    pub has_web_indicator: bool,
+    pub visited_nodes: usize,
+    pub truncated: bool,
+}
+
+/// Per-window masking decision. Unverified windows have their visible region
+/// blacked out instead of leaking or dropping the entire screen capture.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowMaskOutcome {
+    Verified { secure_rects: Vec<WindowRect> },
+    Unverified { reason: String },
+}
+
+/// Returns true if two rectangles agree within `tolerance` logical points on all edges.
+pub fn rects_match(a: WindowRect, b: WindowRect, tolerance: f64) -> bool {
+    (a.x - b.x).abs() <= tolerance
+        && (a.y - b.y).abs() <= tolerance
+        && (a.width - b.width).abs() <= tolerance
+        && (a.height - b.height).abs() <= tolerance
+}
+
+/// Computes the bounding union of two valid rectangles.
+pub fn compute_union_rect(a: WindowRect, b: WindowRect) -> WindowRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    WindowRect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    }
+}
+
+/// Returns the intersection of two rectangles, if non-empty.
+pub fn intersect_rects(a: WindowRect, b: WindowRect) -> Option<WindowRect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 > x0 && y1 > y0 {
+        Some(WindowRect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    } else {
+        None
+    }
+}
+
+/// Subtracts a single occluder rectangle `occ` from `target`, returning 0..=4
+/// non-overlapping rectangles covering `target \ occ`.
+fn subtract_rect(target: WindowRect, occ: WindowRect) -> Vec<WindowRect> {
+    let Some(inter) = intersect_rects(target, occ) else {
+        return vec![target];
+    };
+    let mut out = Vec::with_capacity(4);
+    let tx1 = target.x + target.width;
+    let ty1 = target.y + target.height;
+    let ix0 = inter.x;
+    let iy0 = inter.y;
+    let ix1 = inter.x + inter.width;
+    let iy1 = inter.y + inter.height;
+
+    // Top strip
+    if iy0 > target.y {
+        out.push(WindowRect {
+            x: target.x,
+            y: target.y,
+            width: target.width,
+            height: iy0 - target.y,
+        });
+    }
+    // Bottom strip
+    if iy1 < ty1 {
+        out.push(WindowRect {
+            x: target.x,
+            y: iy1,
+            width: target.width,
+            height: ty1 - iy1,
+        });
+    }
+    // Left strip
+    if ix0 > target.x {
+        out.push(WindowRect {
+            x: target.x,
+            y: iy0,
+            width: ix0 - target.x,
+            height: iy1 - iy0,
+        });
+    }
+    // Right strip
+    if ix1 < tx1 {
+        out.push(WindowRect {
+            x: ix1,
+            y: iy0,
+            width: tx1 - ix1,
+            height: iy1 - iy0,
+        });
+    }
+    out
+}
+
+/// Subtracts all higher-z-order occluder rects from `target` to yield only its
+/// visible uncovered sub-rectangles.
+pub fn subtract_occluders(target: WindowRect, occluders: &[WindowRect]) -> Vec<WindowRect> {
+    let mut pieces = vec![target];
+    for &occ in occluders {
+        if pieces.is_empty() {
+            break;
+        }
+        let mut next = Vec::with_capacity(pieces.len());
+        for p in pieces {
+            next.extend(subtract_rect(p, occ));
+        }
+        pieces = next;
+    }
+    pieces
+}
+
+/// Evaluates whether a dedicated secure-field scan confirms a browser window's
+/// password fields. Unconfirmed or truncated browser scans return `Unverified`
+/// so the window's visible region is blacked out.
+pub fn evaluate_browser_secure_scan(
+    bundle_id: Option<&str>,
+    scan: &SecureScanResult,
+) -> WindowMaskOutcome {
+    let bundle = bundle_id.unwrap_or("");
+    if is_browser_bundle_id(bundle) {
+        if scan.truncated {
+            return WindowMaskOutcome::Unverified {
+                reason: format!(
+                    "Browser '{}' dedicated secure scan hit {} nodes (truncated)",
+                    bundle, scan.visited_nodes
+                ),
+            };
+        }
+        if scan.visited_nodes == 0 || !scan.has_web_indicator {
+            return WindowMaskOutcome::Unverified {
+                reason: format!(
+                    "Browser '{}' web AX content not exposed; masking window region",
+                    bundle
+                ),
+            };
+        }
+    } else if scan.truncated {
+        return WindowMaskOutcome::Unverified {
+            reason: format!(
+                "Window dedicated secure scan hit {} nodes (truncated)",
+                scan.visited_nodes
+            ),
+        };
+    }
+
+    WindowMaskOutcome::Verified {
+        secure_rects: scan.secure_rects.clone(),
+    }
+}
+
+/// Minimal allowlist of non-zero-layer macOS system chrome bundles that do not
+/// display user secrets or OTP codes. Explicitly excludes Notification Center
+/// (`com.apple.notificationcenterui`) so OTP banners are blacked out.
+pub const KNOWN_SAFE_SYSTEM_UI_BUNDLES: &[&str] = &[
+    "com.apple.dock",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter",
+    "com.apple.windowserver",
+];
+
+/// Returns true only for bundles in `KNOWN_SAFE_SYSTEM_UI_BUNDLES`.
+pub fn is_known_safe_system_ui_bundle(bundle_id: Option<&str>) -> bool {
+    let Some(raw) = bundle_id else {
+        return false;
+    };
+    let lower = raw.trim().to_lowercase();
+    KNOWN_SAFE_SYSTEM_UI_BUNDLES.contains(&lower.as_str())
+}
+
+/// Returns true when a visible window MUST be unconditionally blacked out
+/// regardless of its AX scan result:
+/// - any visible window belonging to a hard-blocked app (focused or background)
+/// - any non-zero-layer floating window not in `KNOWN_SAFE_SYSTEM_UI_BUNDLES`
+pub fn must_black_out_window(win: &VisibleWindowInfo) -> bool {
+    if win
+        .bundle_id
+        .as_deref()
+        .map(crate::safety::is_hard_blocked)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if win.layer != 0 && !is_known_safe_system_ui_bundle(win.bundle_id.as_deref()) {
+        return true;
+    }
+    false
+}
+
+/// Computes the final global logical-point rectangles to black out across ALL visible
+/// windows, accounting for z-order overlap, hard-blocked background apps, non-zero-layer
+/// floating popups/notifications, unverified windows, and windows that moved or appeared
+/// between the pre-capture AX scan and post-capture window snapshot.
+pub fn compute_masks_for_visible_windows(
+    pre_windows: &[VisibleWindowInfo],
+    post_windows: &[VisibleWindowInfo],
+    scans: &[(u32, WindowMaskOutcome)],
+) -> Vec<WindowRect> {
+    use std::collections::{HashMap, HashSet};
+
+    let scan_map: HashMap<u32, &WindowMaskOutcome> =
+        scans.iter().map(|(id, o)| (*id, o)).collect();
+    let post_map: HashMap<u32, &VisibleWindowInfo> =
+        post_windows.iter().map(|w| (w.window_id, w)).collect();
+    let pre_ids: HashSet<u32> = pre_windows.iter().map(|w| w.window_id).collect();
+
+    let mut masks = Vec::new();
+    let mut higher_occluders: Vec<WindowRect> = Vec::new();
+
+    for pre in pre_windows {
+        if !pre.bounds.is_valid() {
+            continue;
+        }
+        let moved_or_missing = match post_map.get(&pre.window_id) {
+            Some(post) => !rects_match(pre.bounds, post.bounds, 0.5),
+            None => true,
+        };
+
+        if moved_or_missing {
+            let union = match post_map.get(&pre.window_id) {
+                Some(post) if post.bounds.is_valid() => compute_union_rect(pre.bounds, post.bounds),
+                _ => pre.bounds,
+            };
+            masks.extend(subtract_occluders(union, &higher_occluders));
+            continue;
+        }
+
+        if must_black_out_window(pre) {
+            masks.extend(subtract_occluders(pre.bounds, &higher_occluders));
+            higher_occluders.push(pre.bounds);
+            continue;
+        }
+
+        match scan_map.get(&pre.window_id) {
+            Some(WindowMaskOutcome::Verified { secure_rects }) => {
+                for &sr in secure_rects {
+                    if let Some(clipped) = intersect_rects(sr, pre.bounds) {
+                        masks.extend(subtract_occluders(clipped, &higher_occluders));
+                    }
+                }
+            }
+            Some(WindowMaskOutcome::Unverified { .. }) | None => {
+                masks.extend(subtract_occluders(pre.bounds, &higher_occluders));
+            }
+        }
+
+        higher_occluders.push(pre.bounds);
+    }
+
+    // Any window that appeared between the pre-capture AX scan and post-capture snapshot
+    // was never scanned — black out its entire region!
+    for post in post_windows {
+        if !pre_ids.contains(&post.window_id) && post.bounds.is_valid() {
+            masks.push(post.bounds);
+        }
+    }
+
+    masks
+}
+
+/// Returns true if a bundle identifier belongs to an Electron-based desktop app
+/// where `AXManualAccessibility = true` unlocks web content without VoiceOver.
+pub fn is_electron_bundle_id(bundle_id: &str) -> bool {
+    let lower = bundle_id.trim().to_lowercase();
+    const ELECTRON_MARKERS: &[&str] = &[
+        "com.microsoft.vscode",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "com.linear",
+        "notion.id",
+        "md.obsidian",
+        "com.spotify.client",
+        "com.todesktop.",
+    ];
+    ELECTRON_MARKERS.iter().any(|m| lower == *m || lower.starts_with(m))
+}
+
+/// Returns true if a bundle identifier belongs to a desktop web browser whose
+/// web-content accessibility tree may be incomplete or disabled.
+pub fn is_browser_bundle_id(bundle_id: &str) -> bool {
+    let lower = bundle_id.trim().to_lowercase();
+    const BROWSER_MARKERS: &[&str] = &[
+        "com.google.chrome",
+        "org.chromium.chromium",
+        "com.apple.safari",
+        "org.mozilla.firefox",
+        "com.brave.browser",
+        "com.microsoft.edgemac",
+        "company.thebrowser.browser", // Arc
+        "com.operasoftware.opera",
+        "com.vivaldi.vivaldi",
+        "app.zen-browser.zen",
+        "org.webkit.nightly.webkit",
+    ];
+    BROWSER_MARKERS.iter().any(|m| lower == *m || lower.starts_with(&format!("{}.", m)))
+}
+
+/// Verifies whether a browser's accessibility snapshot exposes enough web-content
+/// structure to trust that zero `AXSecureTextField` elements truly means no password
+/// fields are visible. Fails closed when the tree is empty, truncated, or lacks any
+/// web-area / form / link / heading nodes.
+pub fn can_confirm_browser_secure_fields(snapshot: &AXTreeSnapshot) -> Result<(), String> {
+    let bundle = snapshot.bundle_id.as_deref().unwrap_or("");
+    if !is_browser_bundle_id(bundle) {
+        return Ok(());
+    }
+    if snapshot.truncated {
+        return Err(format!(
+            "Browser '{}' accessibility tree is truncated; cannot confirm all secure fields are masked (frame dropped).",
+            bundle
+        ));
+    }
+    if snapshot.elements.is_empty() {
+        return Err(format!(
+            "Browser '{}' accessibility tree is empty; cannot confirm secure fields (frame dropped).",
+            bundle
+        ));
+    }
+    let has_web_indicator = snapshot.elements.iter().any(|el| {
+        matches!(
+            el.role.as_str(),
+            "AXWebArea"
+                | "AXSecureTextField"
+                | "AXTextField"
+                | "AXTextArea"
+                | "AXLink"
+                | "AXHeading"
+                | "AXSearchField"
+        )
+    });
+    if !has_web_indicator {
+        return Err(format!(
+            "Browser '{}' accessibility tree does not expose web content (enable web AX / VoiceOver support); cannot confirm secure fields (frame dropped).",
+            bundle
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts logical bounding boxes `(x, y, width, height)` for all secure text fields
+/// present in an `AXTreeSnapshot`. Fails closed if the snapshot reports an error or
+/// if a browser's accessibility tree cannot confirm its secure fields.
+pub fn extract_secure_field_rects(
+    snapshot: &AXTreeSnapshot,
+) -> Result<Vec<(f64, f64, f64, f64)>, String> {
+    if let Some(ref err) = snapshot.error {
+        return Err(format!(
+            "Cannot determine secure field rects (fail closed): {}",
+            err
+        ));
+    }
+    can_confirm_browser_secure_fields(snapshot)?;
+    let rects = snapshot
+        .elements
+        .iter()
+        .filter(|el| is_secure_field_role(&el.role) && el.width > 0.0 && el.height > 0.0)
+        .map(|el| (el.x, el.y, el.width, el.height))
+        .collect();
+    Ok(rects)
+}
+
+/// Queries the focused application's accessibility tree and returns logical-point
+/// rectangles for all secure password fields. Returns `Err` if the tree cannot be read
+/// so frame capture can drop the frame fail-closed.
+pub fn get_secure_field_rects() -> Result<Vec<(f64, f64, f64, f64)>, String> {
+    let snapshot = get_accessibility_tree(Some(MAX_ALLOWED_DEPTH), Some(MAX_ALLOWED_ELEMENTS));
+    extract_secure_field_rects(&snapshot)
+}
+
 /// Returns true if an AX role represents an inherently interactive control.
 pub fn is_interactive_role(role: &str) -> bool {
     matches!(
@@ -425,10 +857,33 @@ mod macos {
         fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
         fn CFBooleanGetTypeID() -> CFTypeID;
         fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFDictionaryGetValue(the_dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
         fn CFNumberGetTypeID() -> CFTypeID;
         fn CFNumberIsFloatType(number: CFTypeRef) -> u8;
         fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> u8;
+        static kCFBooleanTrue: CFTypeRef;
     }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+        fn CGRectMakeWithDictionaryRepresentation(
+            dict: CFTypeRef,
+            rect: *mut CGRect,
+        ) -> bool;
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+    const K_CG_NULL_WINDOW_ID: u32 = 0;
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
@@ -444,6 +899,11 @@ mod macos {
             element: AXUIElementRef,
             attribute: CFStringRef,
             value: *mut CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementSetAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: CFTypeRef,
         ) -> AXError;
         fn AXUIElementCopyActionNames(
             element: AXUIElementRef,
@@ -1207,6 +1667,378 @@ mod macos {
             }
         }
     }
+
+    unsafe fn dict_i32(dict: CFTypeRef, key: &CFRef) -> Option<i32> {
+        let val = CFDictionaryGetValue(dict, key.as_ptr());
+        if val.is_null() || CFGetTypeID(val) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        if CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, &mut out as *mut i64 as *mut c_void)
+            != 0
+        {
+            i32::try_from(out).ok()
+        } else {
+            None
+        }
+    }
+
+    unsafe fn dict_f64(dict: CFTypeRef, key: &CFRef) -> Option<f64> {
+        let val = CFDictionaryGetValue(dict, key.as_ptr());
+        if val.is_null() || CFGetTypeID(val) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out: f64 = 0.0;
+        if CFNumberGetValue(val, K_CF_NUMBER_FLOAT64_TYPE, &mut out as *mut f64 as *mut c_void)
+            != 0
+        {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Enumerates visible normal-layer on-screen windows in front-to-back z-order
+    /// (`z_order = 0` is topmost).
+    pub fn list_visible_windows() -> Result<Vec<VisibleWindowInfo>, String> {
+        unsafe {
+            let list_ptr = CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
+                    | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                K_CG_NULL_WINDOW_ID,
+            );
+            let Some(list) = CFRef::from_owned(list_ptr) else {
+                return Err("CGWindowListCopyWindowInfo returned null".to_string());
+            };
+            let k_num = cf_string("kCGWindowNumber")
+                .ok_or_else(|| "Failed to allocate kCGWindowNumber".to_string())?;
+            let k_pid = cf_string("kCGWindowOwnerPID")
+                .ok_or_else(|| "Failed to allocate kCGWindowOwnerPID".to_string())?;
+            let k_layer = cf_string("kCGWindowLayer")
+                .ok_or_else(|| "Failed to allocate kCGWindowLayer".to_string())?;
+            let k_alpha = cf_string("kCGWindowAlpha")
+                .ok_or_else(|| "Failed to allocate kCGWindowAlpha".to_string())?;
+            let k_bounds = cf_string("kCGWindowBounds")
+                .ok_or_else(|| "Failed to allocate kCGWindowBounds".to_string())?;
+
+            let self_pid = std::process::id() as i32;
+            let mut bundle_cache: HashMap<i32, Option<String>> = HashMap::new();
+            let mut result = Vec::new();
+            let count = CFArrayGetCount(list.as_ptr());
+
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(list.as_ptr(), i);
+                if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let layer = dict_i32(dict, &k_layer).unwrap_or(-1);
+                // Include normal windows (0) and non-zero floating/overlay layers (> 0)
+                // so floating password panels and OTP notifications are masked unless known-safe.
+                if layer < 0 {
+                    continue;
+                }
+                let alpha = dict_f64(dict, &k_alpha).unwrap_or(1.0);
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let Some(win_id_i32) = dict_i32(dict, &k_num) else {
+                    continue;
+                };
+                let Some(pid) = dict_i32(dict, &k_pid) else {
+                    continue;
+                };
+                // Skip Aeio's own windows (already excluded from capture via NSWindowSharingNone)
+                // so they are never treated as unverified overlays masking the screen behind them.
+                if pid == self_pid {
+                    continue;
+                }
+                let bounds_dict = CFDictionaryGetValue(dict, k_bounds.as_ptr());
+                if bounds_dict.is_null() || CFGetTypeID(bounds_dict) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let mut rect = CGRect::default();
+                if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) {
+                    continue;
+                }
+                let bounds = WindowRect {
+                    x: rect.origin.x,
+                    y: rect.origin.y,
+                    width: rect.size.width,
+                    height: rect.size.height,
+                };
+                if !bounds.is_valid() {
+                    continue;
+                }
+                let bundle_id = bundle_cache
+                    .entry(pid)
+                    .or_insert_with(|| lookup_app_bundle_and_name(pid).0)
+                    .clone();
+                let z_order = result.len();
+                result.push(VisibleWindowInfo {
+                    window_id: win_id_i32 as u32,
+                    pid,
+                    bundle_id,
+                    bounds,
+                    layer,
+                    z_order,
+                });
+            }
+
+            Ok(result)
+        }
+    }
+
+    /// Requests web-content accessibility exposure without VoiceOver on Chromium,
+    /// Safari/WebKit, Firefox, and Electron apps (`AXEnhancedUserInterface` /
+    /// `AXManualAccessibility`). Safe best-effort: failures simply leave the window
+    /// unconfirmed so its visible region is masked.
+    unsafe fn try_enable_web_accessibility(app_elem: AXUIElementRef, bundle_id: Option<&str>) {
+        let Some(bundle) = bundle_id else {
+            return;
+        };
+        if is_electron_bundle_id(bundle) {
+            if let Some(attr) = cf_string("AXManualAccessibility") {
+                let _ = AXUIElementSetAttributeValue(app_elem, attr.as_ptr(), kCFBooleanTrue);
+            }
+        }
+        if is_browser_bundle_id(bundle) {
+            if let Some(attr) = cf_string("AXEnhancedUserInterface") {
+                let _ = AXUIElementSetAttributeValue(app_elem, attr.as_ptr(), kCFBooleanTrue);
+            }
+        }
+    }
+
+    /// Lightweight recursive walker that ONLY inspects roles/bounds for secure fields
+    /// and web-content indicators, avoiding the general 400-element snapshot cap.
+    unsafe fn walk_secure_only(
+        keys: &AttrKeys,
+        elem: &CFRef,
+        visited: &mut VisitedSet,
+        depth: usize,
+        scan: &mut SecureScanResult,
+    ) {
+        if scan.visited_nodes >= SECURE_FIELD_SCAN_MAX_NODES {
+            scan.truncated = true;
+            return;
+        }
+        if !visited.insert(elem) {
+            return;
+        }
+        scan.visited_nodes += 1;
+
+        let role = copy_attr(elem.as_ptr(), &keys.role)
+            .and_then(|r| cf_string_to_rust(r.as_ptr()))
+            .unwrap_or_default();
+
+        if matches!(
+            role.as_str(),
+            "AXWebArea"
+                | "AXSecureTextField"
+                | "AXTextField"
+                | "AXTextArea"
+                | "AXLink"
+                | "AXHeading"
+                | "AXSearchField"
+        ) {
+            scan.has_web_indicator = true;
+        }
+
+        if is_secure_field_role(&role) {
+            if let (Some(pt), Some(sz)) = (
+                get_point_attr(elem.as_ptr(), &keys.position),
+                get_size_attr(elem.as_ptr(), &keys.size),
+            ) {
+                let rect = WindowRect {
+                    x: pt.x,
+                    y: pt.y,
+                    width: sz.width,
+                    height: sz.height,
+                };
+                if rect.is_valid() {
+                    scan.secure_rects.push(rect);
+                }
+            }
+        }
+
+        if depth >= SECURE_FIELD_SCAN_MAX_DEPTH {
+            return;
+        }
+
+        let children = copy_children(elem.as_ptr(), &keys.children);
+        for child in &children {
+            walk_secure_only(keys, child, visited, depth + 1, scan);
+            if scan.truncated {
+                return;
+            }
+        }
+    }
+
+    /// Scans every visible window's owning PID for secure text fields, matching
+    /// windows by bounds when multiple windows share a PID. Unverified windows are
+    /// reported as `WindowMaskOutcome::Unverified` so their visible region is masked.
+    pub fn scan_visible_windows(windows: &[VisibleWindowInfo]) -> Vec<(u32, WindowMaskOutcome)> {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return windows
+                    .iter()
+                    .map(|w| {
+                        (
+                            w.window_id,
+                            WindowMaskOutcome::Unverified {
+                                reason: "Accessibility permission not granted".to_string(),
+                            },
+                        )
+                    })
+                    .collect();
+            }
+
+            let Some(keys) = AttrKeys::new() else {
+                return windows
+                    .iter()
+                    .map(|w| {
+                        (
+                            w.window_id,
+                            WindowMaskOutcome::Unverified {
+                                reason: "Failed to allocate AX attribute keys".to_string(),
+                            },
+                        )
+                    })
+                    .collect();
+            };
+            let Some(k_windows) = cf_string("AXWindows") else {
+                return windows
+                    .iter()
+                    .map(|w| {
+                        (
+                            w.window_id,
+                            WindowMaskOutcome::Unverified {
+                                reason: "Failed to allocate AXWindows key".to_string(),
+                            },
+                        )
+                    })
+                    .collect();
+            };
+
+            let mut pid_windows_cache: HashMap<i32, Vec<(WindowRect, WindowMaskOutcome)>> =
+                HashMap::new();
+            let mut results = Vec::with_capacity(windows.len());
+
+            for win in windows {
+                // Hard-blocked apps and non-safe floating layers are unconditionally masked.
+                if must_black_out_window(win) {
+                    results.push((
+                        win.window_id,
+                        WindowMaskOutcome::Unverified {
+                            reason: format!(
+                                "Window {} ({:?}, layer={}) unconditionally blacked out by policy",
+                                win.window_id, win.bundle_id, win.layer
+                            ),
+                        },
+                    ));
+                    continue;
+                }
+                if win.layer != 0 {
+                    results.push((
+                        win.window_id,
+                        WindowMaskOutcome::Verified {
+                            secure_rects: Vec::new(),
+                        },
+                    ));
+                    continue;
+                }
+
+                let per_pid = pid_windows_cache.entry(win.pid).or_insert_with(|| {
+                    let Some(app_elem) = CFRef::from_owned(AXUIElementCreateApplication(win.pid))
+                    else {
+                        return Vec::new();
+                    };
+                    AXUIElementSetMessagingTimeout(app_elem.as_ptr(), 0.4);
+                    try_enable_web_accessibility(app_elem.as_ptr(), win.bundle_id.as_deref());
+
+                    let ax_wins = copy_children(app_elem.as_ptr(), &k_windows);
+                    let mut collected = Vec::with_capacity(ax_wins.len());
+                    for ax_win in &ax_wins {
+                        let (Some(pt), Some(sz)) = (
+                            get_point_attr(ax_win.as_ptr(), &keys.position),
+                            get_size_attr(ax_win.as_ptr(), &keys.size),
+                        ) else {
+                            continue;
+                        };
+                        let wrect = WindowRect {
+                            x: pt.x,
+                            y: pt.y,
+                            width: sz.width,
+                            height: sz.height,
+                        };
+                        let mut scan = SecureScanResult {
+                            secure_rects: Vec::new(),
+                            has_web_indicator: false,
+                            visited_nodes: 0,
+                            truncated: false,
+                        };
+                        let mut visited = VisitedSet::new();
+                        walk_secure_only(&keys, ax_win, &mut visited, 0, &mut scan);
+                        let outcome =
+                            evaluate_browser_secure_scan(win.bundle_id.as_deref(), &scan);
+                        collected.push((wrect, outcome));
+                    }
+                    collected
+                });
+
+                let matched = per_pid
+                    .iter()
+                    .find(|(wrect, _)| rects_match(*wrect, win.bounds, 4.0))
+                    .map(|(_, outcome)| outcome.clone());
+
+                let outcome = matched.unwrap_or_else(|| WindowMaskOutcome::Unverified {
+                    reason: format!(
+                        "Could not match CGWindow {} ({:?}) to an AX window",
+                        win.window_id, win.bundle_id
+                    ),
+                });
+                results.push((win.window_id, outcome));
+            }
+
+            results
+        }
+    }
+}
+
+/// Lists all visible normal-layer on-screen windows in front-to-back z-order.
+pub fn list_visible_windows() -> Result<Vec<VisibleWindowInfo>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_visible_windows()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Visible window enumeration is not implemented on this platform".to_string())
+    }
+}
+
+/// Scans every visible on-screen window for secure password fields using the
+/// dedicated high-cap scanner. Windows that cannot be verified are returned as
+/// `WindowMaskOutcome::Unverified` so callers black out their visible region.
+pub fn scan_visible_windows(windows: &[VisibleWindowInfo]) -> Vec<(u32, WindowMaskOutcome)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::scan_visible_windows(windows)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        windows
+            .iter()
+            .map(|w| {
+                (
+                    w.window_id,
+                    WindowMaskOutcome::Unverified {
+                        reason: "Per-window AX scanning is not implemented on this platform"
+                            .to_string(),
+                    },
+                )
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1393,5 +2225,429 @@ mod tests {
         assert_eq!(normalize_action_name(""), "AXPress");
         assert_eq!(normalize_action_name("   "), "AXPress");
         assert_eq!(normalize_action_name(" AXShowMenu "), "AXShowMenu");
+    }
+
+    #[test]
+    fn test_extract_secure_field_rects_and_fail_closed() {
+        let err_snap = AXTreeSnapshot {
+            app_name: String::new(),
+            bundle_id: None,
+            pid: None,
+            elements: Vec::new(),
+            truncated: false,
+            platform: "macos".to_string(),
+            error: Some("Accessibility permission not granted".to_string()),
+        };
+        assert!(
+            extract_secure_field_rects(&err_snap).is_err(),
+            "Snapshot with error must fail closed"
+        );
+
+        let snap = AXTreeSnapshot {
+            app_name: "Login".to_string(),
+            bundle_id: Some("com.example.login".to_string()),
+            pid: Some(42),
+            elements: vec![
+                AXElementInfo {
+                    index: 0,
+                    role: "AXTextField".to_string(),
+                    title: Some("Username".to_string()),
+                    description: None,
+                    value: Some("alice".to_string()),
+                    x: 100.0,
+                    y: 100.0,
+                    width: 200.0,
+                    height: 30.0,
+                    actions: vec![],
+                    focused: false,
+                },
+                AXElementInfo {
+                    index: 1,
+                    role: "AXSecureTextField".to_string(),
+                    title: Some("Password".to_string()),
+                    description: None,
+                    value: None,
+                    x: 100.0,
+                    y: 150.0,
+                    width: 200.0,
+                    height: 30.0,
+                    actions: vec![],
+                    focused: true,
+                },
+                AXElementInfo {
+                    index: 2,
+                    role: "password text".to_string(),
+                    title: None,
+                    description: None,
+                    value: None,
+                    x: 120.0,
+                    y: 200.0,
+                    width: 180.0,
+                    height: 24.0,
+                    actions: vec![],
+                    focused: false,
+                },
+                AXElementInfo {
+                    index: 3,
+                    role: "AXSecureTextField".to_string(),
+                    title: Some("ZeroSize".to_string()),
+                    description: None,
+                    value: None,
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 20.0,
+                    actions: vec![],
+                    focused: false,
+                },
+            ],
+            truncated: false,
+            platform: "macos".to_string(),
+            error: None,
+        };
+        let rects = extract_secure_field_rects(&snap).expect("Should extract secure rects");
+        assert_eq!(
+            rects,
+            vec![(100.0, 150.0, 200.0, 30.0), (120.0, 200.0, 180.0, 24.0)]
+        );
+    }
+
+    #[test]
+    fn test_browser_unconfirmed_ax_tree_fails_closed() {
+        let chrome_empty = AXTreeSnapshot {
+            app_name: "Google Chrome".to_string(),
+            bundle_id: Some("com.google.Chrome".to_string()),
+            pid: Some(900),
+            elements: vec![],
+            truncated: false,
+            platform: "macos".to_string(),
+            error: None,
+        };
+        assert!(extract_secure_field_rects(&chrome_empty).is_err());
+
+        let chrome_toolbar_only = AXTreeSnapshot {
+            app_name: "Google Chrome".to_string(),
+            bundle_id: Some("com.google.Chrome".to_string()),
+            pid: Some(900),
+            elements: vec![AXElementInfo {
+                index: 0,
+                role: "AXButton".to_string(),
+                title: Some("Back".to_string()),
+                description: None,
+                value: None,
+                x: 10.0,
+                y: 40.0,
+                width: 24.0,
+                height: 24.0,
+                actions: vec![],
+                focused: false,
+            }],
+            truncated: false,
+            platform: "macos".to_string(),
+            error: None,
+        };
+        assert!(
+            extract_secure_field_rects(&chrome_toolbar_only).is_err(),
+            "Browser exposing only chrome buttons without web content must fail closed"
+        );
+
+        let chrome_truncated = AXTreeSnapshot {
+            app_name: "Google Chrome".to_string(),
+            bundle_id: Some("com.google.Chrome".to_string()),
+            pid: Some(900),
+            elements: vec![AXElementInfo {
+                index: 0,
+                role: "AXWebArea".to_string(),
+                title: Some("Page".to_string()),
+                description: None,
+                value: None,
+                x: 0.0,
+                y: 80.0,
+                width: 1200.0,
+                height: 800.0,
+                actions: vec![],
+                focused: false,
+            }],
+            truncated: true,
+            platform: "macos".to_string(),
+            error: None,
+        };
+        assert!(
+            extract_secure_field_rects(&chrome_truncated).is_err(),
+            "Truncated browser AX tree cannot confirm all password fields"
+        );
+
+        let chrome_confirmed = AXTreeSnapshot {
+            app_name: "Google Chrome".to_string(),
+            bundle_id: Some("com.google.Chrome".to_string()),
+            pid: Some(900),
+            elements: vec![AXElementInfo {
+                index: 0,
+                role: "AXSecureTextField".to_string(),
+                title: Some("Password".to_string()),
+                description: None,
+                value: None,
+                x: 200.0,
+                y: 300.0,
+                width: 220.0,
+                height: 32.0,
+                actions: vec![],
+                focused: true,
+            }],
+            truncated: false,
+            platform: "macos".to_string(),
+            error: None,
+        };
+        let rects = extract_secure_field_rects(&chrome_confirmed)
+            .expect("Confirmed browser AX tree should return secure rects");
+        assert_eq!(rects, vec![(200.0, 300.0, 220.0, 32.0)]);
+    }
+
+    #[test]
+    fn test_background_browser_password_masked_while_textedit_focused() {
+        let textedit = VisibleWindowInfo {
+            window_id: 1,
+            pid: 100,
+            bundle_id: Some("com.apple.textedit".to_string()),
+            bounds: WindowRect { x: 0.0, y: 0.0, width: 600.0, height: 500.0 },
+            layer: 0,
+            z_order: 0,
+        };
+        let safari_behind = VisibleWindowInfo {
+            window_id: 2,
+            pid: 200,
+            bundle_id: Some("com.apple.safari".to_string()),
+            bounds: WindowRect { x: 400.0, y: 50.0, width: 800.0, height: 600.0 },
+            layer: 0,
+            z_order: 1,
+        };
+        let pw_rect = WindowRect { x: 700.0, y: 200.0, width: 220.0, height: 32.0 };
+        let windows = vec![textedit, safari_behind];
+        let scans = vec![
+            (1, WindowMaskOutcome::Verified { secure_rects: vec![] }),
+            (2, WindowMaskOutcome::Verified { secure_rects: vec![pw_rect] }),
+        ];
+
+        let masks = compute_masks_for_visible_windows(&windows, &windows, &scans);
+        assert!(
+            masks.contains(&pw_rect),
+            "Background browser password field must be masked even when TextEdit is frontmost"
+        );
+    }
+
+    #[test]
+    fn test_overlapping_windows_only_black_out_visible_region_of_unverified_window() {
+        let fg_verified = VisibleWindowInfo {
+            window_id: 10,
+            pid: 100,
+            bundle_id: Some("com.apple.textedit".to_string()),
+            bounds: WindowRect { x: 0.0, y: 0.0, width: 400.0, height: 400.0 },
+            layer: 0,
+            z_order: 0,
+        };
+        let bg_unverified = VisibleWindowInfo {
+            window_id: 20,
+            pid: 200,
+            bundle_id: Some("com.google.chrome".to_string()),
+            bounds: WindowRect { x: 200.0, y: 0.0, width: 400.0, height: 400.0 },
+            layer: 0,
+            z_order: 1,
+        };
+        let windows = vec![fg_verified, bg_unverified];
+        let scans = vec![
+            (10, WindowMaskOutcome::Verified { secure_rects: vec![] }),
+            (20, WindowMaskOutcome::Unverified { reason: "web AX unavailable".to_string() }),
+        ];
+
+        let masks = compute_masks_for_visible_windows(&windows, &windows, &scans);
+        // Only the uncovered strip x=[400..600], y=[0..400] of the background browser should be masked!
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0], WindowRect { x: 400.0, y: 0.0, width: 200.0, height: 400.0 });
+    }
+
+    #[test]
+    fn test_window_moved_between_ax_read_and_capture_masks_union() {
+        let pre = vec![VisibleWindowInfo {
+            window_id: 42,
+            pid: 200,
+            bundle_id: Some("com.google.chrome".to_string()),
+            bounds: WindowRect { x: 100.0, y: 100.0, width: 500.0, height: 400.0 },
+            layer: 0,
+            z_order: 0,
+        }];
+        let post = vec![VisibleWindowInfo {
+            window_id: 42,
+            pid: 200,
+            bundle_id: Some("com.google.chrome".to_string()),
+            bounds: WindowRect { x: 250.0, y: 120.0, width: 500.0, height: 400.0 },
+            layer: 0,
+            z_order: 0,
+        }];
+        let scans = vec![(42, WindowMaskOutcome::Verified { secure_rects: vec![] })];
+
+        let masks = compute_masks_for_visible_windows(&pre, &post, &scans);
+        assert_eq!(
+            masks,
+            vec![WindowRect { x: 100.0, y: 100.0, width: 650.0, height: 420.0 }],
+            "Moved window must black out the union of pre and post bounds"
+        );
+    }
+
+    #[test]
+    fn test_new_window_appearing_during_capture_is_blacked_out() {
+        let pre = vec![VisibleWindowInfo {
+            window_id: 1,
+            pid: 100,
+            bundle_id: Some("com.apple.textedit".to_string()),
+            bounds: WindowRect { x: 0.0, y: 0.0, width: 400.0, height: 400.0 },
+            layer: 0,
+            z_order: 0,
+        }];
+        let post = vec![
+            VisibleWindowInfo {
+                window_id: 99,
+                pid: 300,
+                bundle_id: Some("com.apple.safari".to_string()),
+                bounds: WindowRect { x: 500.0, y: 100.0, width: 300.0, height: 200.0 },
+                layer: 0,
+                z_order: 0,
+            },
+            pre[0].clone(),
+        ];
+        let scans = vec![(1, WindowMaskOutcome::Verified { secure_rects: vec![] })];
+
+        let masks = compute_masks_for_visible_windows(&pre, &post, &scans);
+        assert!(
+            masks.contains(&WindowRect { x: 500.0, y: 100.0, width: 300.0, height: 200.0 }),
+            "Window appearing between AX read and capture must be blacked out"
+        );
+    }
+
+    #[test]
+    fn test_large_browser_page_over_400_elements_confirmed_by_dedicated_scan() {
+        let scan = SecureScanResult {
+            secure_rects: vec![WindowRect { x: 300.0, y: 400.0, width: 200.0, height: 30.0 }],
+            has_web_indicator: true,
+            visited_nodes: 2500, // Well past the general MAX_ALLOWED_ELEMENTS=400!
+            truncated: false,
+        };
+        let outcome = evaluate_browser_secure_scan(Some("com.google.chrome"), &scan);
+        assert_eq!(
+            outcome,
+            WindowMaskOutcome::Verified {
+                secure_rects: vec![WindowRect { x: 300.0, y: 400.0, width: 200.0, height: 30.0 }],
+            }
+        );
+
+        let unconfirmed_scan = SecureScanResult {
+            secure_rects: vec![],
+            has_web_indicator: false,
+            visited_nodes: 12,
+            truncated: false,
+        };
+        assert!(matches!(
+            evaluate_browser_secure_scan(Some("com.google.chrome"), &unconfirmed_scan),
+            WindowMaskOutcome::Unverified { .. }
+        ));
+
+        let truncated_scan = SecureScanResult {
+            secure_rects: vec![],
+            has_web_indicator: true,
+            visited_nodes: SECURE_FIELD_SCAN_MAX_NODES,
+            truncated: true,
+        };
+        assert!(matches!(
+            evaluate_browser_secure_scan(Some("com.apple.safari"), &truncated_scan),
+            WindowMaskOutcome::Unverified { .. }
+        ));
+    }
+
+    #[test]
+    fn test_hard_blocked_background_app_always_blacked_out() {
+        let textedit = VisibleWindowInfo {
+            window_id: 1,
+            pid: 100,
+            bundle_id: Some("com.apple.textedit".to_string()),
+            bounds: WindowRect { x: 0.0, y: 0.0, width: 400.0, height: 400.0 },
+            layer: 0,
+            z_order: 0,
+        };
+        let password_mgr_behind = VisibleWindowInfo {
+            window_id: 2,
+            pid: 200,
+            bundle_id: Some("com.1password".to_string()),
+            bounds: WindowRect { x: 400.0, y: 0.0, width: 500.0, height: 500.0 },
+            layer: 0,
+            z_order: 1,
+        };
+        let windows = vec![textedit, password_mgr_behind];
+        // Even if an AX scan mistakenly claimed Verified with no AXSecureTextField rects
+        // (e.g. plaintext password displayed in background), the window MUST be blacked out.
+        let scans = vec![
+            (1, WindowMaskOutcome::Verified { secure_rects: vec![] }),
+            (2, WindowMaskOutcome::Verified { secure_rects: vec![] }),
+        ];
+
+        let masks = compute_masks_for_visible_windows(&windows, &windows, &scans);
+        assert!(
+            masks.contains(&WindowRect { x: 400.0, y: 0.0, width: 500.0, height: 500.0 }),
+            "Hard-blocked background app must always be blacked out even if scan returned Verified"
+        );
+    }
+
+    #[test]
+    fn test_nonzero_layer_windows_blacked_out_unless_known_safe_system_ui() {
+        let safe_dock = VisibleWindowInfo {
+            window_id: 10,
+            pid: 50,
+            bundle_id: Some("com.apple.dock".to_string()),
+            bounds: WindowRect { x: 0.0, y: 740.0, width: 1280.0, height: 60.0 },
+            layer: 20,
+            z_order: 0,
+        };
+        let otp_notification = VisibleWindowInfo {
+            window_id: 11,
+            pid: 60,
+            bundle_id: Some("com.apple.notificationcenterui".to_string()),
+            bounds: WindowRect { x: 920.0, y: 30.0, width: 340.0, height: 90.0 },
+            layer: 25,
+            z_order: 1,
+        };
+        let floating_popup = VisibleWindowInfo {
+            window_id: 12,
+            pid: 70,
+            bundle_id: Some("com.some.floatinghelper".to_string()),
+            bounds: WindowRect { x: 300.0, y: 200.0, width: 400.0, height: 300.0 },
+            layer: 3,
+            z_order: 2,
+        };
+
+        assert!(is_known_safe_system_ui_bundle(Some("com.apple.dock")));
+        assert!(is_known_safe_system_ui_bundle(Some("com.apple.systemuiserver")));
+        assert!(is_known_safe_system_ui_bundle(Some("com.apple.controlcenter")));
+        assert!(is_known_safe_system_ui_bundle(Some("com.apple.windowserver")));
+        assert!(!is_known_safe_system_ui_bundle(Some("com.apple.notificationcenterui")));
+        assert!(!is_known_safe_system_ui_bundle(Some("com.some.floatinghelper")));
+
+        let windows = vec![safe_dock, otp_notification, floating_popup];
+        let scans = vec![
+            (10, WindowMaskOutcome::Verified { secure_rects: vec![] }),
+            (11, WindowMaskOutcome::Verified { secure_rects: vec![] }),
+            (12, WindowMaskOutcome::Verified { secure_rects: vec![] }),
+        ];
+
+        let masks = compute_masks_for_visible_windows(&windows, &windows, &scans);
+        assert!(
+            !masks.contains(&WindowRect { x: 0.0, y: 740.0, width: 1280.0, height: 60.0 }),
+            "Known-safe Dock layer should remain visible"
+        );
+        assert!(
+            masks.contains(&WindowRect { x: 920.0, y: 30.0, width: 340.0, height: 90.0 }),
+            "Notification Center OTP banner on non-zero layer must be blacked out"
+        );
+        assert!(
+            masks.contains(&WindowRect { x: 300.0, y: 200.0, width: 400.0, height: 300.0 }),
+            "Unknown floating popup on non-zero layer must be blacked out"
+        );
     }
 }

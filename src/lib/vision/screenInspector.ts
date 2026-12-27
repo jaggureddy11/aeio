@@ -21,6 +21,11 @@ export async function inspectActiveScreen(
 ): Promise<ScreenInspectionResult> {
   // 1. Capture screen frame data (or reuse pre-captured frame)
   const screenData = existingScreenData || (await captureScreenData());
+  if (!screenData || typeof screenData.base64 !== 'string' || screenData.base64.trim().length === 0) {
+    throw new Error(
+      'Screen capture returned no image data. Check macOS Screen Recording permission (for Terminal when running in dev mode) and retry.'
+    );
+  }
 
   // 2. Query active window context (app name, title, bounds)
   let activeWindow: ActiveWindowInfo | null = null;
