@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { AeLogo } from '../common/AeLogo';
 import { useSettingsStore } from '../../stores/settingsStore';
+import { DEFAULT_GEMINI_MODEL } from '../../lib/providers/gemini';
 import { useChatStore, ChatSession } from '../../stores/chatStore';
 import { useMemoryStore } from '../../stores/memoryStore';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
@@ -89,7 +90,7 @@ function getProviderDisplayName(provider: string, ollamaModel?: string): string 
   switch (provider) {
     case 'qwen-coder': return 'Qwen 2.5 Coder';
     case 'claude': return 'Claude 3.5 Sonnet';
-    case 'gemini': return 'Gemini 2.5 Flash';
+    case 'gemini': return `Gemini (${DEFAULT_GEMINI_MODEL})`;
     case 'openai': return 'GPT-4o';
     case 'bedrock': return 'AWS Bedrock';
     case 'aeio-free': return 'Claude 3.5 Haiku';

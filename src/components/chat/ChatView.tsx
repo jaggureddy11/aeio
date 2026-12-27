@@ -22,6 +22,51 @@ interface Props {
   onOpenSettings?: () => void;
 }
 
+function getErrorBannerTitle(err: string): string {
+  const lower = err.toLowerCase();
+  if (
+    lower.includes('refused') ||
+    lower.includes('blocked') ||
+    lower.includes('allowlist') ||
+    lower.includes('kill switch') ||
+    lower.includes('security policy') ||
+    lower.includes('denied')
+  ) {
+    return 'Action Blocked';
+  }
+  if (
+    lower.includes('permission') ||
+    lower.includes('accessibility') ||
+    lower.includes('screen recording') ||
+    lower.includes('microphone')
+  ) {
+    return 'Permission Required';
+  }
+  if (
+    lower.includes('api key') ||
+    lower.includes('expired') ||
+    lower.includes('401') ||
+    lower.includes('403') ||
+    lower.includes('unauthorized')
+  ) {
+    return 'API Key / Auth Issue';
+  }
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('quota')) {
+    return 'Rate Limited';
+  }
+  if (
+    lower.includes('network') ||
+    lower.includes('offline') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('timeout') ||
+    lower.includes('unreachable') ||
+    lower.includes('econnrefused')
+  ) {
+    return 'Connection Issue';
+  }
+  return 'Action Failed';
+}
+
 export const ChatView: React.FC<Props> = ({ onOpenSettings }) => {
   const {
     messages,
@@ -240,7 +285,7 @@ export const ChatView: React.FC<Props> = ({ onOpenSettings }) => {
               <div className="error-banner-top">
                 <div className="error-banner-label">
                   <AlertTriangle size={15} className="error-icon" />
-                  <span>Connection Issue</span>
+                  <span>{getErrorBannerTitle(error)}</span>
                 </div>
                 <button
                   type="button"

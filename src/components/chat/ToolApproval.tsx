@@ -266,7 +266,7 @@ export const ToolApprovalCard: React.FC<Props> = ({
         {execution.toolName === 'open_app' && (
           <div className="code-command-snippet">
             <span className="arg-label">Application:</span>
-            <code>{execution.args.name || execution.args.app || execution.args.appName || execution.args.target}</code>
+            <code>{execution.args.name || execution.args.app || execution.args.appName || execution.args.target || execution.args.payload || 'Unknown app'}</code>
           </div>
         )}
 

@@ -3,6 +3,7 @@ import { MoreHorizontal, Check, Sun, Moon, Laptop, Plus, Trash2, Brain, Settings
 import { AeLogo } from '../common/AeLogo';
 import { useSettingsStore, ThemeMode } from '../../stores/settingsStore';
 import { isTauri } from '../../lib/ipc';
+import { DEFAULT_GEMINI_MODEL } from '../../lib/providers/gemini';
 
 interface Props {
   title?: string;
@@ -32,7 +33,7 @@ export const ClaudeTopBar: React.FC<Props> = ({
       : activeProvider === 'claude'
       ? 'Claude 3.5 Sonnet'
       : activeProvider === 'gemini'
-      ? 'Gemini 2.5 Flash'
+      ? `Gemini (${DEFAULT_GEMINI_MODEL})`
       : activeProvider === 'openai'
       ? 'GPT-4o'
       : activeProvider === 'bedrock'
