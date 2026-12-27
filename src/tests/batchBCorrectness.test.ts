@@ -4,6 +4,8 @@ import { useSettingsStore } from '../stores/settingsStore';
 import { RealtimeDuplexSession } from '../lib/voice/realtimeSession';
 import { SkydiveRunner } from '../lib/agent/realtimeLoop';
 import * as ipc from '../lib/ipc';
+import * as providers from '../lib/providers';
+import { globalLiveScreenStream } from '../lib/vision/liveScreenStream';
 
 describe('M0.5 Batch B — Item 6: Pixel to logical point conversion per display', () => {
   beforeEach(() => {
@@ -85,5 +87,47 @@ describe('M0.5 Batch B — Item 7: Strict element_index parsing (never default t
     });
 
     expect(axSpy).toHaveBeenCalledWith(5, 'AXPress');
+  });
+});
+
+describe('M0.5 Batch B — Item 8: Start screen stream in SkydiveRunner and send image to model', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('starts globalLiveScreenStream on run and sends frame image to orchestrateChat', async () => {
+    const startSpy = vi.spyOn(globalLiveScreenStream, 'start').mockResolvedValue(true);
+    const stopSpy = vi.spyOn(globalLiveScreenStream, 'stop').mockResolvedValue();
+    vi.spyOn(globalLiveScreenStream, 'getLatestFrame').mockReturnValue({
+      id: 'f1',
+      base64: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+      mimeType: 'image/jpeg',
+      width: 2880,
+      height: 1800,
+      timestamp: Date.now(),
+      signature: 'sig-1',
+      sequence: 1,
+      source: 'provider',
+    });
+
+    const chatSpy = vi.spyOn(providers, 'orchestrateChat').mockResolvedValue({
+      content: '{"thought":"done","tool":"finish","args":{"summary":"ok"},"done":true}',
+      providerId: 'openai',
+      modelName: 'test',
+      isLocal: false,
+      taskType: 'planning',
+    });
+
+    const runner = new SkydiveRunner();
+    await runner.run('Describe the screen', {
+      executionMode: 'guide',
+      speedMode: 'fastest',
+    });
+
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(chatSpy).toHaveBeenCalled();
+    const sentMessages = chatSpy.mock.calls[0][0];
+    expect(sentMessages[0].images?.length).toBeGreaterThan(0);
   });
 });

@@ -40,6 +40,7 @@ import {
 } from '../safety/twoTierSafety';
 import { ActionIntent, RiskLevel } from '../types/actionIntent';
 import { getAccessibilityTree, isTauri, performAccessibilityAction, parseElementIndex } from '../ipc';
+import { scaledImageToLogicalPoint } from '../safety/displayCoords';
 import { orchestrateChat, ProviderMessage } from '../providers';
 import { globalLiveScreenStream } from '../vision/liveScreenStream';
 import { isDestructiveCommandClient, isGuiActionDestructive, normalizeToolName } from './plan';
@@ -54,6 +55,14 @@ export interface SkydiveFrame {
   timestamp: number;
   width?: number;
   height?: number;
+  logicalWidth?: number;
+  logicalHeight?: number;
+  originX?: number;
+  originY?: number;
+  scaleFactor?: number;
+  modelImageWidth?: number;
+  modelImageHeight?: number;
+  hash?: string;
   /** Optional ephemeral frame payload (never written to text safety logs). */
   base64?: string;
   summary?: string;
@@ -241,6 +250,54 @@ function isOsInputTool(tool: string): boolean {
   );
 }
 
+async function compressFrameForModel(
+  rawBase64: string,
+  width?: number,
+  height?: number,
+  maxWidth = 1280,
+  quality = 0.72
+): Promise<{ base64: string; imageWidth: number; imageHeight: number }> {
+  const srcWidth = width && width > 0 ? width : 1280;
+  const srcHeight = height && height > 0 ? height : 720;
+  const dataUrl = rawBase64.startsWith('data:')
+    ? rawBase64
+    : `data:image/png;base64,${rawBase64}`;
+
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return { base64: dataUrl, imageWidth: srcWidth, imageHeight: srcHeight };
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const iw = img.naturalWidth || srcWidth;
+      const ih = img.naturalHeight || srcHeight;
+      const scale = iw > maxWidth ? maxWidth / iw : 1;
+      const outW = Math.max(1, Math.round(iw * scale));
+      const outH = Math.max(1, Math.round(ih * scale));
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ base64: dataUrl, imageWidth: iw, imageHeight: ih });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, outW, outH);
+        const compressed = canvas.toDataURL('image/jpeg', quality);
+        resolve({ base64: compressed, imageWidth: outW, imageHeight: outH });
+      } catch {
+        resolve({ base64: dataUrl, imageWidth: iw, imageHeight: ih });
+      }
+    };
+    img.onerror = () => {
+      resolve({ base64: dataUrl, imageWidth: srcWidth, imageHeight: srcHeight });
+    };
+    img.src = dataUrl;
+  });
+}
+
 async function defaultCaptureFrame(): Promise<SkydiveFrame | null> {
   const latest = globalLiveScreenStream.getLatestFrame();
   let axSummary = '';
@@ -271,6 +328,7 @@ async function defaultCaptureFrame(): Promise<SkydiveFrame | null> {
     timestamp: latest?.timestamp ?? Date.now(),
     width: latest?.width,
     height: latest?.height,
+    hash: latest?.signature,
     base64: latest?.base64,
     summary: axSummary || (latest ? `Live frame #${latest.sequence}` : undefined),
     untrustedScreenText: axSummary || undefined,
@@ -627,6 +685,12 @@ export class SkydiveRunner {
 
     this.emit({ type: 'started', goal, executionMode, speedMode });
     this.notify();
+
+    // Start ephemeral screen stream when using default capture pipeline
+    const ownsScreenStream = !opts.captureFrame;
+    if (ownsScreenStream) {
+      await globalLiveScreenStream.start({ speedMode }).catch(() => false);
+    }
 
     // Speculative frame capture promise for overlapping observation + action
     const frameCaptureFn = opts.captureFrame ?? defaultCaptureFrame;
@@ -997,6 +1061,9 @@ export class SkydiveRunner {
       return this.getSnapshot();
     } finally {
       this.runEndedAtMs = nowHighResMs();
+      if (ownsScreenStream) {
+        globalLiveScreenStream.stop();
+      }
       unsubSession();
       this.abortController = null;
     }
@@ -1131,10 +1198,23 @@ Respond with a single JSON block: {"thought": "...", "tool": "...", "args": {...
       ? wrapUntrustedScreenContext(ctx.goal, frameText)
       : `Goal: ${ctx.goal}${frameText ? `\nCurrent screen: ${frameText}` : ''}`;
 
+    let images: string[] | undefined;
+    let modelImageDims: { width: number; height: number } | undefined;
+    if (ctx.frame?.base64) {
+      const compressed = await compressFrameForModel(
+        ctx.frame.base64,
+        ctx.frame.width,
+        ctx.frame.height
+      );
+      images = [compressed.base64];
+      modelImageDims = { width: compressed.imageWidth, height: compressed.imageHeight };
+    }
+
     const messages: ProviderMessage[] = [
       {
         role: 'user',
         content: `${goalAndScreenBlock}\nStep: ${ctx.stepNumber}/${ctx.maxSteps}\n${historyText}${steeringText}\nDecide the next action.`,
+        ...(images ? { images } : {}),
       },
     ];
 
@@ -1152,6 +1232,34 @@ Respond with a single JSON block: {"thought": "...", "tool": "...", "args": {...
         summary: res.content.slice(0, 400),
       };
     }
+
+    // Map coordinates predicted on a downscaled image back to global OS logical points
+    if (
+      modelImageDims &&
+      ctx.frame?.width &&
+      ctx.frame?.height &&
+      typeof parsed.targetX === 'number' &&
+      typeof parsed.targetY === 'number'
+    ) {
+      const mapped = scaledImageToLogicalPoint(
+        parsed.targetX,
+        parsed.targetY,
+        modelImageDims.width,
+        modelImageDims.height,
+        {
+          pixelWidth: ctx.frame.width,
+          pixelHeight: ctx.frame.height,
+          logicalWidth: ctx.frame.logicalWidth,
+          logicalHeight: ctx.frame.logicalHeight,
+          originX: ctx.frame.originX,
+          originY: ctx.frame.originY,
+          scaleFactor: ctx.frame.scaleFactor,
+        }
+      );
+      parsed.targetX = mapped.x;
+      parsed.targetY = mapped.y;
+    }
+
     return parsed;
   }
 
