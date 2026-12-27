@@ -6,6 +6,48 @@
 
 ---
 
+## Coverage Table
+
+### By User Flow
+| Flow | Status | Notes |
+| --- | --- | --- |
+| First launch / config migration | tested | `lib.rs:85-105` migrates saved `enabled=false -> true`; full `cargo test` green |
+| Settings & provider selection | tested | Strict selected-provider routing (`orchestrator.ts`); `orchestrator.test.ts` green |
+| Typed chat & error banners | tested | `ChatView.tsx` error title classification; `safeJsonParse` in `chatStore.ts` |
+| Voice & STT (`en-IN`) | tested / live-partial | `AudioWorklet` PCM16 added in `realtimeSession.ts`; `SpeechRecognition` retained as non-realtime fallback (AUDIT-006); live mic 20-command test unchecked |
+| Notch window | tested | Logical sizing + `y=38pt` below camera notch; cross-window `aeio-shared-message` sync |
+| Screen inspect (`Cmd+Shift+O`) | tested | Requires image payload; skips Aeio own PID; masks all visible windows + non-zero layers |
+| Open app | tested | Any installed app opens with spoken-name resolution; returns `Err` if missing (AUDIT-001) |
+| Click / type / scroll / keys / drag | tested | No allowlist for normal apps; hard-blocked for terminals/password managers; coordinate click, icon-only click, drag-to-Trash, `Cmd+Enter`, `Delete`/`Cmd+Backspace` pause in risky contexts |
+| Multi-step tasks (`SkydiveRunner`) | tested | Concurrent `run()` refused (AUDIT-007); `"type hello in TextEdit"` loop proof green |
+| Confirmations | tested | Single-use SHA-256 nonces + keyword + coordinate AX label + key shortcut + drag target checks |
+| Stop / undo / `Esc × 2` | tested | `AgentInputGuard` active across injection; `Esc × 2` & kill switch stop voice & queued actions |
+| Memory (SQLite + sqlite-vec) | tested | Full 156/156 Rust suite including 5k & 50k synthetic benchmarks |
+| Providers | tested | Live Gemini model list verified (`gemini-3.7-flash` active); Gemini Live WS connected; OpenAI key expired (AUDIT-011) |
+| MCP & browser tools | read / unit-tested | Unit tests pass; live reconnect/crash recovery not checked |
+
+### By Source Folder
+| Folder | Status | Notes |
+| --- | --- | --- |
+| `src/components/chat/` | read & tested | `ChatView`, `DynamicIslandNotchWindow`, `ToolApproval` |
+| `src/components/layout/` | read & tested | `ClaudeTopBar`, `Sidebar` (real model ID) |
+| `src/components/settings/` | read | Settings panel & provider config |
+| `src/lib/agent/` | read & tested | `realtimeLoop`, `uiCommands`, `toolRegistry`, `plan` |
+| `src/lib/providers/` | read & tested | `orchestrator`, `gemini`, `bedrock`, `realtime` |
+| `src/lib/safety/` | read & tested | `twoTierSafety`, `allowlist`, `approvalGate`, `displayCoords` |
+| `src/lib/vision/` | read & tested | `screenInspector`, `liveScreenStream` |
+| `src/lib/voice/` | read & tested | `voiceEngine`, `realtimeSession`, `pcm16Worklet` |
+| `src/lib/mcp/` | not checked live | Unit tests pass via `npm test` |
+| `src/stores/` | read & tested | `chatStore`, `settingsStore` |
+| `src-tauri/src/accessibility/` | read & tested | Visible-window z-order, hard-blocked & non-zero-layer masking, dedicated 15k secure scan |
+| `src-tauri/src/capture/` | read & tested | Single masked choke point, static bypass test, `list_active_display_ids` (AUDIT-009) |
+| `src-tauri/src/safety/` | read & tested | `input_driver`, `action_classifier`, `allowlist`, `audit`, `overlay` |
+| `src-tauri/src/tools/` | read & tested | `os_automation`, `notch` |
+| `src-tauri/src/memory/` | tested | Full SQLite + vec + 5k/50k benchmark tests |
+| `server/` | tested | `cd server && npm test` (22/22); `tsc` has missing `@cloudflare/workers-types` (AUDIT-010) |
+
+---
+
 ## Coordinate-Based Click Confirmation Check
 **Question**: Do delete/send/payment confirmations work when the button is clicked by `(x, y)` coordinates, not only when the request contains those words?  
 **Answer**: **NO.**

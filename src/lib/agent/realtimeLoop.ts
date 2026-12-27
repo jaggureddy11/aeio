@@ -843,6 +843,16 @@ export class SkydiveRunner {
   }
 
   public async run(goal: string, opts: SkydiveRunOptions = {}): Promise<SkydiveSnapshot> {
+    if (
+      this.status === 'running' ||
+      this.status === 'paused' ||
+      this.status === 'waiting_for_approval'
+    ) {
+      throw new Error(
+        `A Skydive task is already running (${this.status}: "${this.goal}"). Wait for it to finish, steer it, or stop it first.`
+      );
+    }
+
     this.activeSession = opts.session ?? globalSkydiveSession;
     this.activeAnnotations = opts.annotations ?? globalAnnotationStore;
     this.activePrivacy = opts.privacy ?? globalPrivacyRetention;

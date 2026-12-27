@@ -306,6 +306,35 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Returns active display IDs for multi-monitor capture support.
+/// On macOS uses CoreGraphics `CGGetActiveDisplayList`; falls back to `[0]` on other platforms.
+pub fn list_active_display_ids() -> Vec<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGGetActiveDisplayList(
+                max_displays: u32,
+                active_displays: *mut u32,
+                display_count: *mut u32,
+            ) -> i32;
+            fn CGMainDisplayID() -> u32;
+        }
+        unsafe {
+            let mut displays = [0u32; 16];
+            let mut count: u32 = 0;
+            if CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) == 0 && count > 0 {
+                return displays[..count as usize].to_vec();
+            }
+            return vec![CGMainDisplayID()];
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![0]
+    }
+}
+
 /// Lists available displays/capture sources. Uses Tauri monitor enumeration when available.
 pub fn list_capture_sources(app: Option<&AppHandle>) -> Vec<CaptureSource> {
     if let Some(app_handle) = app {

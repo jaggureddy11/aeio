@@ -434,6 +434,50 @@ export function resolveTargetAxLabelAtCoords(
   return best?.label ?? null;
 }
 
+const RISKY_CONTEXT_BUNDLES = [
+  'com.apple.mail',
+  'com.apple.ichat',
+  'com.apple.mobilemessages',
+  'com.tinyspeck.slackmacgap',
+  'com.hnc.discord',
+  'com.microsoft.teams',
+  'com.microsoft.outlook',
+  'org.mozilla.thunderbird',
+  'com.apple.finder',
+  'com.apple.safari',
+  'com.google.chrome',
+  'org.mozilla.firefox',
+  'company.thebrowser.browser',
+  'com.microsoft.edgemac',
+  'com.brave.browser',
+];
+
+function isRiskyAppContext(bundleId?: string, screenText?: string): boolean {
+  const b = (bundleId || '').trim().toLowerCase();
+  if (b && RISKY_CONTEXT_BUNDLES.some((r) => b === r || b.startsWith(`${r}.`))) {
+    return true;
+  }
+  const s = (screenText || '').toLowerCase();
+  return /\b(?:checkout|payment|billing|invoice|wire\s+transfer|mail|slack|messages|trash|inbox)\b/.test(s);
+}
+
+function normalizeKeyList(args: Record<string, any> | undefined): string[] {
+  if (!args || typeof args !== 'object') return [];
+  if (Array.isArray(args.keys)) {
+    return args.keys.map((k) => String(k).trim().toLowerCase()).filter(Boolean);
+  }
+  if (typeof args.key === 'string') {
+    return [args.key.trim().toLowerCase()];
+  }
+  if (typeof args.keys === 'string') {
+    return args.keys
+      .split(/[+\s]+/)
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+  }
+  return [];
+}
+
 export function evaluateTier1(input: SafetyCheckInput): Tier1Result {
   const start = nowMs();
   const profile = getPolicyModeBehavior(input.policyMode);
@@ -509,8 +553,8 @@ export function evaluateTier1(input: SafetyCheckInput): Tier1Result {
   }
 
   // 4b. Coordinate-click AX target check: if clicking by (x, y) over a sensitive button
-  //     (Delete / Send / Pay / Buy / etc.), pause for confirmation even when the declared
-  //     intent text is neutral (e.g. "Click the blue button").
+  //     (Delete / Send / Pay / Buy / etc.), OR over an unlabeled/icon-only button in a risky app,
+  //     pause for confirmation even when the declared intent text is neutral.
   if (
     verdict !== 'block' &&
     verdict !== 'pause_for_user' &&
@@ -530,6 +574,66 @@ export function evaluateTier1(input: SafetyCheckInput): Tier1Result {
             break;
           }
         }
+      }
+    } else if (isRiskyAppContext(input.appBundleId, input.untrustedScreenText)) {
+      if (pauseCategories.has('outbound_message') || pauseCategories.has('deletion')) {
+        verdict = 'pause_for_user';
+        mandatoryPauseCategory = mandatoryPauseCategory ?? 'system_change';
+        reasons.push(
+          `Coordinate click at (${args.x}, ${args.y}) has no readable/labeled AX target in a risky app context (${input.appBundleId || 'unknown'}).`
+        );
+      }
+    }
+  }
+
+  // 4c. Drag-to-Trash / sensitive drop-target check
+  if (verdict !== 'block' && verdict !== 'pause_for_user' && tool === 'gui_drag') {
+    const endX = typeof args.endX === 'number' ? args.endX : typeof args.toX === 'number' ? args.toX : NaN;
+    const endY = typeof args.endY === 'number' ? args.endY : typeof args.toY === 'number' ? args.toY : NaN;
+    if (Number.isFinite(endX) && Number.isFinite(endY)) {
+      const dropLabel = resolveTargetAxLabelAtCoords(input.untrustedScreenText, endX, endY);
+      if (dropLabel) {
+        for (const rule of STANDALONE_TARGET_LABEL_RULES) {
+          if (rule.pattern.test(dropLabel)) {
+            detectedRiskCategory = detectedRiskCategory ?? rule.category;
+            if (pauseCategories.has(rule.category)) {
+              verdict = 'pause_for_user';
+              mandatoryPauseCategory = mandatoryPauseCategory ?? rule.category;
+              reasons.push(`${rule.label} (drag target "${dropLabel}")`);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4d. Risky keyboard shortcuts: Cmd+Enter / Ctrl+Enter (send/confirm), Delete / Cmd+Backspace (delete)
+  if (
+    verdict !== 'block' &&
+    verdict !== 'pause_for_user' &&
+    (tool === 'gui_key_combo' || tool === 'simulate_key_press')
+  ) {
+    const keys = normalizeKeyList(args);
+    const hasMod = keys.some((k) => k === 'cmd' || k === 'command' || k === 'meta' || k === 'ctrl' || k === 'control');
+    const hasEnter = keys.some((k) => k === 'enter' || k === 'return');
+    const hasDelete = keys.some((k) => k === 'delete' || k === 'forwarddelete' || k === 'del');
+    const hasBackspace = keys.some((k) => k === 'backspace');
+    const risky = isRiskyAppContext(input.appBundleId, input.untrustedScreenText);
+
+    if (risky && (hasDelete || (hasMod && hasBackspace))) {
+      detectedRiskCategory = detectedRiskCategory ?? 'deletion';
+      if (pauseCategories.has('deletion')) {
+        verdict = 'pause_for_user';
+        mandatoryPauseCategory = mandatoryPauseCategory ?? 'deletion';
+        reasons.push(`Delete shortcut (${keys.join('+')}) in ${input.appBundleId || 'risky context'}`);
+      }
+    } else if (risky && hasMod && hasEnter) {
+      detectedRiskCategory = detectedRiskCategory ?? 'outbound_message';
+      if (pauseCategories.has('outbound_message')) {
+        verdict = 'pause_for_user';
+        mandatoryPauseCategory = mandatoryPauseCategory ?? 'outbound_message';
+        reasons.push(`Send/confirm shortcut (${keys.join('+')}) in ${input.appBundleId || 'risky context'}`);
       }
     }
   }
