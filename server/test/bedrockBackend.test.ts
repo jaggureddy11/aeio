@@ -274,7 +274,7 @@ describe('AWS Bedrock Backend Endpoints', () => {
       };
       const hmac = async (key: ArrayBuffer | Uint8Array, s: string) => {
         const raw = key instanceof Uint8Array ? key : new Uint8Array(key);
-        const k = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+        const k = await crypto.subtle.importKey('raw', raw as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
         return crypto.subtle.sign('HMAC', k, enc.encode(s));
       };
       const toHex = (buf: ArrayBuffer) =>
