@@ -50,6 +50,10 @@ pub struct ScreenStreamStatus {
     pub capture_backend: String,
 }
 
+fn default_scale_factor() -> f64 {
+    1.0
+}
+
 /// Single ephemeral in-memory frame captured by the stream worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EphemeralFrame {
@@ -57,10 +61,60 @@ pub struct EphemeralFrame {
     pub timestamp_ms: i64,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub logical_width: u32,
+    #[serde(default)]
+    pub logical_height: u32,
+    #[serde(default)]
+    pub origin_x: f64,
+    #[serde(default)]
+    pub origin_y: f64,
+    #[serde(default = "default_scale_factor")]
+    pub scale_factor: f64,
     pub hash: String,
     pub changed: bool,
     pub base64: String,
     pub mime: String,
+}
+
+/// Returns `(logical_width, logical_height, origin_x, origin_y, scale_factor)` for the main display.
+fn resolve_main_display_geometry(pixel_width: u32, pixel_height: u32) -> (u32, u32, f64, f64, f64) {
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct CGSize {
+            width: f64,
+            height: f64,
+        }
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct CGRect {
+            origin: CGPoint,
+            size: CGSize,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGMainDisplayID() -> u32;
+            fn CGDisplayBounds(display: u32) -> CGRect;
+        }
+        unsafe {
+            let rect = CGDisplayBounds(CGMainDisplayID());
+            if rect.size.width > 0.0 && rect.size.height > 0.0 {
+                let lw = rect.size.width.round() as u32;
+                let lh = rect.size.height.round() as u32;
+                let scale = if lw > 0 { pixel_width as f64 / lw as f64 } else { 1.0 };
+                return (lw, lh, rect.origin.x, rect.origin.y, scale);
+            }
+        }
+    }
+    (pixel_width, pixel_height, 0.0, 0.0, 1.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,6 +555,8 @@ fn push_frame_bytes(bytes: Vec<u8>, width: u32, height: u32) -> ScreenFrameEvent
     state.frames_captured = state.frames_captured.saturating_add(1);
 
     if changed {
+        let (logical_width, logical_height, origin_x, origin_y, scale_factor) =
+            resolve_main_display_geometry(width, height);
         let base64_payload = format!(
             "data:image/png;base64,{}",
             BASE64_STANDARD.encode(&bytes)
@@ -510,6 +566,11 @@ fn push_frame_bytes(bytes: Vec<u8>, width: u32, height: u32) -> ScreenFrameEvent
             timestamp_ms,
             width,
             height,
+            logical_width,
+            logical_height,
+            origin_x,
+            origin_y,
+            scale_factor,
             hash: hash.clone(),
             changed: true,
             base64: base64_payload,

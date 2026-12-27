@@ -2,6 +2,7 @@ import * as ipc from '../../ipc';
 import { captureScreenData, focusApp, ScreenData } from '../../ipc';
 import { executeGuardedStep, ActionResult } from '../../safety/inputDriver';
 import { resolveGroundingTarget } from '../../safety/groundingClient';
+import { pixelToLogicalPoint, pixelBoxToLogicalBox } from '../../safety/displayCoords';
 import { globalAnnotationStore } from '../../safety/annotations';
 import { globalSkydiveSession } from '../../safety/skydiveSession';
 import { useSettingsStore } from '../../../stores/settingsStore';
@@ -102,6 +103,16 @@ export async function groundElementOnScreen(
   const settings = useSettingsStore.getState();
   const endpoint = settings.groundingEndpointUrl?.trim();
 
+  const space = {
+    pixelWidth: screen.width,
+    pixelHeight: screen.height,
+    logicalWidth: (screen as { logicalWidth?: number }).logicalWidth,
+    logicalHeight: (screen as { logicalHeight?: number }).logicalHeight,
+    originX: (screen as { originX?: number }).originX,
+    originY: (screen as { originY?: number }).originY,
+    scaleFactor: (screen as { scaleFactor?: number }).scaleFactor,
+  };
+
   if (endpoint) {
     try {
       const result = await resolveGroundingTarget(endpoint, {
@@ -112,8 +123,10 @@ export async function groundElementOnScreen(
         screenHeight: screen.height,
       });
       return {
-        coordinate: result.coordinate,
-        boundingBox: result.boundingBox,
+        coordinate: pixelToLogicalPoint(result.coordinate.x, result.coordinate.y, space),
+        boundingBox: result.boundingBox
+          ? pixelBoxToLogicalBox(result.boundingBox, space)
+          : undefined,
         confidence: result.confidence,
       };
     } catch (err: any) {
@@ -122,7 +135,7 @@ export async function groundElementOnScreen(
   }
 
   // Fallback: If no dedicated model endpoint is configured or available,
-  // evaluate basic heuristic spatial targets (e.g. center, search bar area, corners)
+  // evaluate basic heuristic spatial targets in physical pixels then convert to logical points
   const lower = instruction.toLowerCase();
   let x = Math.round(screen.width / 2);
   let y = Math.round(screen.height / 2);
@@ -138,7 +151,7 @@ export async function groundElementOnScreen(
   }
 
   return {
-    coordinate: { x, y },
+    coordinate: pixelToLogicalPoint(x, y, space),
     confidence: 0.75,
   };
 }
