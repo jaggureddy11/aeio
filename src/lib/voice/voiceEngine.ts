@@ -727,63 +727,10 @@ export class VoiceEngine {
   }
 
   private initRecognition(): void {
-    if (typeof window === 'undefined') return;
-    const SpeechRecognition =
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-
-    if (!SpeechRecognition) {
-      return;
-    }
-
-    try {
-      this.recognition = new SpeechRecognition();
-      this.recognition.continuous = false;
-      this.recognition.interimResults = true;
-      this.recognition.lang = DEFAULT_SPEECH_LANG;
-
-      this.recognition.onstart = () => {
-        this.isListening = true;
-        this.emitState('listening');
-        this.emitStatus('Listening for command...');
-        earcons.playWakeTone();
-      };
-
-      this.recognition.onresult = (event: any) => {
-        let interimTranscript = '';
-        let finalTranscript = '';
-
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          const item = event.results[i];
-          if (item.isFinal) {
-            finalTranscript += item[0].transcript;
-          } else {
-            interimTranscript += item[0].transcript;
-          }
-        }
-
-        const text = normalizeCustomVocabulary(finalTranscript || interimTranscript);
-        this.emitTranscript(text, !!finalTranscript);
-      };
-
-      this.recognition.onerror = (event: any) => {
-        this.isListening = false;
-        this.emitState('idle');
-        if (event.error === 'no-speech') {
-          this.emitStatus('No speech detected. Speak clearly or type your command.');
-        } else if (event.error === 'not-allowed') {
-          this.emitStatus('Microphone permission not granted. Please check System Settings.');
-        } else {
-          this.emitStatus(`Microphone status: ${event.error}`);
-        }
-      };
-
-      this.recognition.onend = () => {
-        this.isListening = false;
-        this.emitState('idle');
-      };
-    } catch {
-      // Ignore
-    }
+    // Browser Web SpeechRecognition has been removed from v0.1.0.
+    // Live transcription uses AudioWorklet PCM16 (16 kHz mono, en-IN) via Gemini Live
+    // in `realtimeSession.ts`.
+    this.recognition = null;
   }
 
   public isAvailable(): boolean {

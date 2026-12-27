@@ -140,8 +140,8 @@ pub fn map_logical_rect_to_capture_pixels(
     })
 }
 
-/// Returns `(logical_width, logical_height, origin_x, origin_y, scale_factor)` for the main display.
-fn resolve_main_display_geometry(pixel_width: u32, pixel_height: u32) -> (u32, u32, f64, f64, f64) {
+/// Returns `(logical_width, logical_height, origin_x, origin_y, scale_factor)` for a display ID.
+fn resolve_display_geometry(display_id: u32, pixel_width: u32, pixel_height: u32) -> (u32, u32, f64, f64, f64) {
     #[cfg(target_os = "macos")]
     {
         #[repr(C)]
@@ -164,11 +164,10 @@ fn resolve_main_display_geometry(pixel_width: u32, pixel_height: u32) -> (u32, u
         }
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
-            fn CGMainDisplayID() -> u32;
             fn CGDisplayBounds(display: u32) -> CGRect;
         }
         unsafe {
-            let rect = CGDisplayBounds(CGMainDisplayID());
+            let rect = CGDisplayBounds(display_id);
             if rect.size.width > 0.0 && rect.size.height > 0.0 {
                 let lw = rect.size.width.round() as u32;
                 let lh = rect.size.height.round() as u32;
@@ -178,6 +177,22 @@ fn resolve_main_display_geometry(pixel_width: u32, pixel_height: u32) -> (u32, u
         }
     }
     (pixel_width, pixel_height, 0.0, 0.0, 1.0)
+}
+
+/// Returns `(logical_width, logical_height, origin_x, origin_y, scale_factor)` for the main display.
+fn resolve_main_display_geometry(pixel_width: u32, pixel_height: u32) -> (u32, u32, f64, f64, f64) {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGMainDisplayID() -> u32;
+        }
+        return resolve_display_geometry(unsafe { CGMainDisplayID() }, pixel_width, pixel_height);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        resolve_display_geometry(0, pixel_width, pixel_height)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -563,18 +578,55 @@ mod macos {
             .ok_or_else(|| "CGBitmapContextCreateImage returned null".to_string())
     }
 
-    /// Captures the main display in-process via CoreGraphics, re-verifies visible window
-    /// bounds immediately after capture (masking the union of any window that moved,
-    /// resized, appeared, or disappeared), paints solid black rectangles over every
+    /// Captures the target display (`display_id`) in-process via CoreGraphics, re-verifies
+    /// visible window bounds immediately after capture (masking the union of any window that
+    /// moved, resized, appeared, or disappeared), paints solid black rectangles over every
     /// secure/unverified visible region, and encodes via ImageIO.
     pub fn capture_main_display_guarded(
         uti: &str,
         pre_windows: &[crate::accessibility::VisibleWindowInfo],
         scans: &[(u32, crate::accessibility::WindowMaskOutcome)],
     ) -> Result<(Vec<u8>, u32, u32), String> {
+        // Select the display containing the topmost normal window, falling back to main display.
+        let target_display = unsafe {
+            let main_id = CGMainDisplayID();
+            let active = super::list_active_display_ids();
+            if active.len() > 1 {
+                if let Some(top) = pre_windows.iter().find(|w| w.layer == 0) {
+                    let cx = top.bounds.x + top.bounds.width * 0.5;
+                    let cy = top.bounds.y + top.bounds.height * 0.5;
+                    #[link(name = "CoreGraphics", kind = "framework")]
+                    extern "C" {
+                        fn CGDisplayBounds(display: u32) -> CGRect;
+                    }
+                    active
+                        .into_iter()
+                        .find(|&did| {
+                            let b = CGDisplayBounds(did);
+                            cx >= b.origin.x
+                                && cx < b.origin.x + b.size.width
+                                && cy >= b.origin.y
+                                && cy < b.origin.y + b.size.height
+                        })
+                        .unwrap_or(main_id)
+                } else {
+                    main_id
+                }
+            } else {
+                main_id
+            }
+        };
+        capture_display_guarded_by_id(target_display, uti, pre_windows, scans)
+    }
+
+    pub fn capture_display_guarded_by_id(
+        display_id: u32,
+        uti: &str,
+        pre_windows: &[crate::accessibility::VisibleWindowInfo],
+        scans: &[(u32, crate::accessibility::WindowMaskOutcome)],
+    ) -> Result<(Vec<u8>, u32, u32), String> {
         let uti_cstr = CString::new(uti).map_err(|e| format!("Invalid UTI string: {}", e))?;
         unsafe {
-            let display_id = CGMainDisplayID();
             let raw_image = CFRef::from_owned(CGDisplayCreateImage(display_id))
                 .ok_or_else(|| "CGDisplayCreateImage returned null".to_string())?;
 
@@ -593,7 +645,7 @@ mod macos {
             let h = u32::try_from(height).unwrap_or(u32::MAX);
 
             let (_lw, _lh, origin_x, origin_y, scale_factor) =
-                super::resolve_main_display_geometry(w, h);
+                super::resolve_display_geometry(display_id, w, h);
             let pixel_rects: Vec<super::PixelRect> = logical_masks
                 .iter()
                 .filter_map(|r| {
