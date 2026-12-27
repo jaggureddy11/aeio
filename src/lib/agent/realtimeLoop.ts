@@ -187,6 +187,12 @@ export interface SkydiveRunOptions {
     input: SafetyCheckInput,
     tier1: Tier1Result
   ) => Promise<Tier2Result>;
+  /** Optional custom region-diff scorer (0..1) for verifying pixel change near the target. */
+  regionDiffFn?: (
+    beforeFrame: SkydiveFrame,
+    afterFrame: SkydiveFrame,
+    region: { x: number; y: number; width: number; height: number }
+  ) => Promise<number | null>;
   onEvent?: (event: SkydiveLoopEvent) => void;
   session?: SkydiveSessionController;
   annotations?: AnnotationStore;
@@ -380,6 +386,235 @@ function extractCoordinates(decision: SkydiveDecision): {
     fromX,
     fromY,
     boundingBox: decision.boundingBox,
+  };
+}
+
+export interface ActionEffectVerification {
+  status: 'verified' | 'uncertain';
+  reason: string;
+  method?: 'ax_state' | 'region_diff';
+}
+
+interface ParsedAxLine {
+  index?: number;
+  role: string;
+  label: string;
+  x?: number;
+  y?: number;
+  raw: string;
+}
+
+function parseAxSummaryLines(text?: string): ParsedAxLine[] {
+  if (!text) return [];
+  const results: ParsedAxLine[] = [];
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim();
+    // Matches compact AX lines like: [0] AXButton "Save" @(412,240)
+    const m = /^\[(\d+)\]\s+(\S+)(?:\s+"([^"]*)")?(?:.*?@\((-?\d+),\s*(-?\d+))?/.exec(line);
+    if (!m) continue;
+    results.push({
+      index: Number(m[1]),
+      role: m[2],
+      label: m[3] ?? '',
+      x: m[4] !== undefined ? Number(m[4]) : undefined,
+      y: m[5] !== undefined ? Number(m[5]) : undefined,
+      raw: line,
+    });
+  }
+  return results;
+}
+
+function findMatchingAxLine(
+  lines: ParsedAxLine[],
+  elementIndex?: number,
+  targetX?: number,
+  targetY?: number,
+  tolerancePx = 80
+): ParsedAxLine | undefined {
+  if (typeof elementIndex === 'number' && Number.isInteger(elementIndex)) {
+    const byIndex = lines.find((l) => l.index === elementIndex);
+    if (byIndex) return byIndex;
+  }
+  if (typeof targetX === 'number' && typeof targetY === 'number') {
+    let best: { line: ParsedAxLine; dist: number } | undefined;
+    for (const line of lines) {
+      if (typeof line.x !== 'number' || typeof line.y !== 'number') continue;
+      const dist = Math.hypot(line.x - targetX, line.y - targetY);
+      if (dist <= tolerancePx && (!best || dist < best.dist)) {
+        best = { line, dist };
+      }
+    }
+    return best?.line;
+  }
+  return undefined;
+}
+
+function resolveTargetRegion(
+  decision: SkydiveDecision,
+  frame?: SkydiveFrame | null
+): { x: number; y: number; width: number; height: number } | null {
+  const coords = extractCoordinates(decision);
+  if (coords.boundingBox) {
+    const [bx, by, bw, bh] = coords.boundingBox;
+    if (bw > 0 && bh > 0) {
+      return { x: bx, y: by, width: bw, height: bh };
+    }
+  }
+  if (typeof coords.x === 'number' && typeof coords.y === 'number') {
+    const radius = 64;
+    const ox = frame?.originX ?? 0;
+    const oy = frame?.originY ?? 0;
+    const scale = frame?.scaleFactor && frame.scaleFactor > 0 ? frame.scaleFactor : 1;
+    const px = (coords.x - ox) * scale;
+    const py = (coords.y - oy) * scale;
+    return {
+      x: Math.max(0, Math.round(px - radius * scale)),
+      y: Math.max(0, Math.round(py - radius * scale)),
+      width: Math.max(16, Math.round(radius * 2 * scale)),
+      height: Math.max(16, Math.round(radius * 2 * scale)),
+    };
+  }
+  return null;
+}
+
+async function computeCanvasRegionDiff(
+  beforeBase64: string,
+  afterBase64: string,
+  region: { x: number; y: number; width: number; height: number }
+): Promise<number | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+  const loadImg = (src: string) =>
+    new Promise<HTMLImageElement | null>((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src.startsWith('data:') ? src : `data:image/png;base64,${src}`;
+    });
+
+  const [imgA, imgB] = await Promise.all([loadImg(beforeBase64), loadImg(afterBase64)]);
+  if (!imgA || !imgB) return null;
+
+  const w = Math.max(1, Math.min(Math.round(region.width), imgA.naturalWidth, imgB.naturalWidth));
+  const h = Math.max(1, Math.min(Math.round(region.height), imgA.naturalHeight, imgB.naturalHeight));
+  const x = Math.max(0, Math.min(Math.round(region.x), imgA.naturalWidth - w));
+  const y = Math.max(0, Math.min(Math.round(region.y), imgA.naturalHeight - h));
+
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.drawImage(imgA, x, y, w, h, 0, 0, w, h);
+    const dataA = ctx.getImageData(0, 0, w, h).data;
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(imgB, x, y, w, h, 0, 0, w, h);
+    const dataB = ctx.getImageData(0, 0, w, h).data;
+
+    let diffSum = 0;
+    const pixels = w * h;
+    for (let i = 0; i < dataA.length; i += 4) {
+      diffSum +=
+        Math.abs(dataA[i] - dataB[i]) +
+        Math.abs(dataA[i + 1] - dataB[i + 1]) +
+        Math.abs(dataA[i + 2] - dataB[i + 2]);
+    }
+    return diffSum / (pixels * 3 * 255);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies that an OS action produced an observable effect NEAR THE TARGET
+ * (AX element state change or cropped pixel region diff around the target).
+ * Unrelated global screen changes (e.g. clocks or notifications) return `uncertain`.
+ */
+export async function verifyExpectedActionEffect(
+  decision: SkydiveDecision,
+  beforeFrame: SkydiveFrame | null,
+  afterFrame: SkydiveFrame | null,
+  regionDiffFn?: SkydiveRunOptions['regionDiffFn']
+): Promise<ActionEffectVerification> {
+  if (!beforeFrame || !afterFrame) {
+    return {
+      status: 'uncertain',
+      reason: 'Missing before or after frame for target-scoped verification',
+    };
+  }
+
+  const coords = extractCoordinates(decision);
+  const rawIdx =
+    typeof decision.args?.element_index === 'number'
+      ? decision.args.element_index
+      : typeof decision.args?.elementIndex === 'number'
+      ? decision.args.elementIndex
+      : undefined;
+
+  // 1. Prefer target-specific AX element state change
+  const beforeAx = parseAxSummaryLines(beforeFrame.untrustedScreenText ?? beforeFrame.summary);
+  const afterAx = parseAxSummaryLines(afterFrame.untrustedScreenText ?? afterFrame.summary);
+  if (beforeAx.length > 0 && afterAx.length > 0) {
+    const beforeEl = findMatchingAxLine(beforeAx, rawIdx, coords.x, coords.y);
+    const afterEl = findMatchingAxLine(afterAx, rawIdx, coords.x, coords.y);
+
+    if (beforeEl && !afterEl) {
+      return {
+        status: 'verified',
+        method: 'ax_state',
+        reason: `Target AX element [${beforeEl.index}] ${beforeEl.role} disappeared after action`,
+      };
+    }
+    if (beforeEl && afterEl && beforeEl.raw !== afterEl.raw) {
+      return {
+        status: 'verified',
+        method: 'ax_state',
+        reason: `Target AX element [${beforeEl.index}] ${beforeEl.role} state changed`,
+      };
+    }
+    if (beforeEl && afterEl && beforeEl.raw === afterEl.raw) {
+      // Only check pixel region if target element text looks unchanged (e.g., canvas/custom control)
+      const region = resolveTargetRegion(decision, beforeFrame);
+      if (!region) {
+        return {
+          status: 'uncertain',
+          reason: `Target AX element [${beforeEl.index}] ${beforeEl.role} did not change after action`,
+        };
+      }
+    }
+  }
+
+  // 2. Fallback to cropped pixel region diff around the target
+  const region = resolveTargetRegion(decision, beforeFrame);
+  if (region) {
+    let diff: number | null = null;
+    if (regionDiffFn) {
+      diff = await regionDiffFn(beforeFrame, afterFrame, region);
+    } else if (beforeFrame.base64 && afterFrame.base64) {
+      diff = await computeCanvasRegionDiff(beforeFrame.base64, afterFrame.base64, region);
+    }
+    if (diff !== null) {
+      const REGION_DIFF_THRESHOLD = 0.015;
+      if (diff >= REGION_DIFF_THRESHOLD) {
+        return {
+          status: 'verified',
+          method: 'region_diff',
+          reason: `Target region changed (diff=${diff.toFixed(4)})`,
+        };
+      }
+      return {
+        status: 'uncertain',
+        reason: `No significant pixel change near target (diff=${diff.toFixed(4)} < ${REGION_DIFF_THRESHOLD})`,
+      };
+    }
+  }
+
+  return {
+    status: 'uncertain',
+    reason: 'No target-scoped AX state change or pixel region diff available to verify effect',
   };
 }
 
@@ -1027,24 +1262,18 @@ export class SkydiveRunner {
             globalDispatchTracker.markDisposition(dispatchId, 'partial', failNote);
             globalDispatchTracker.markVerification(dispatchId, 'failed', failNote);
           } else if (isOsInputTool(normalizedTool)) {
-            const beforeSig = frame?.hash ?? frame?.base64 ?? frame?.summary;
-            const afterSig = afterFrame?.hash ?? afterFrame?.base64 ?? afterFrame?.summary;
-            if (beforeSig && afterSig && beforeSig !== afterSig) {
+            const verification = await verifyExpectedActionEffect(
+              decision,
+              frame,
+              afterFrame,
+              opts.regionDiffFn
+            );
+            if (verification.status === 'verified') {
               globalDispatchTracker.markDisposition(dispatchId, 'dispatched');
-              globalDispatchTracker.markVerification(dispatchId, 'verified', 'Before/after frame changed');
+              globalDispatchTracker.markVerification(dispatchId, 'verified', verification.reason);
             } else {
-              globalDispatchTracker.markDisposition(
-                dispatchId,
-                'uncertain',
-                !beforeSig || !afterSig
-                  ? 'Missing before or after frame for verification'
-                  : 'No observable change between before and after frame'
-              );
-              globalDispatchTracker.markVerification(
-                dispatchId,
-                'pending',
-                'Cannot verify effect without observable change'
-              );
+              globalDispatchTracker.markDisposition(dispatchId, 'uncertain', verification.reason);
+              globalDispatchTracker.markVerification(dispatchId, 'pending', verification.reason);
             }
           } else {
             globalDispatchTracker.markDisposition(dispatchId, 'dispatched');

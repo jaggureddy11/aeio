@@ -455,8 +455,14 @@ pub fn capture_screen(app: tauri::AppHandle, output_path: String) -> Result<Stri
         allowed_roots.push(app_data_dir);
     }
     let validated = validate_capture_screen_path(&output_path, &allowed_roots)?;
-    crate::safety::capture_native_screenshot(&validated)
-        .map(|p| p.to_string_lossy().to_string())
+    let (bytes, _, _) = crate::capture::capture_masked_png_bytes()?;
+    if let Some(parent) = validated.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create screenshot directory: {}", e))?;
+    }
+    std::fs::write(&validated, &bytes)
+        .map_err(|e| format!("Failed to write masked screenshot: {}", e))?;
+    Ok(validated.to_string_lossy().to_string())
 }
 
 #[tauri::command]

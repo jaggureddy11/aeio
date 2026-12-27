@@ -239,11 +239,16 @@ pub fn execute_action_with_visual_audit(
     let pre_path = screenshots_dir.join(format!("{}_before.png", audit_id));
     let post_path = screenshots_dir.join(format!("{}_after.png", audit_id));
 
-    // 1. Pre-execution silent capture (dropped/skipped if sensitive, secure input, or indeterminate)
+    // 1. Pre-execution silent capture (masked, dropped/skipped if sensitive, secure input, or indeterminate)
     let (pre_path_str, pre_sha256) = if frame_allowed {
-        let _ = super::screenshot::capture_native_screenshot(&pre_path);
-        let hash = calculate_file_sha256(&pre_path).unwrap_or_else(|_| "hash_unavailable".to_string());
-        (pre_path.to_string_lossy().to_string(), hash)
+        match crate::capture::capture_masked_png_bytes() {
+            Ok((bytes, _, _)) => {
+                let _ = fs::write(&pre_path, &bytes);
+                let hash = calculate_file_sha256(&pre_path).unwrap_or_else(|_| "hash_unavailable".to_string());
+                (pre_path.to_string_lossy().to_string(), hash)
+            }
+            Err(_) => (String::new(), "redacted_dropped".to_string()),
+        }
     } else {
         (String::new(), "redacted_dropped".to_string())
     };
@@ -281,9 +286,14 @@ pub fn execute_action_with_visual_audit(
         (String::new(), "redacted_dropped".to_string())
     } else if execution_result.is_ok() {
         std::thread::sleep(Duration::from_millis(300));
-        let _ = super::screenshot::capture_native_screenshot(&post_path);
-        let hash = calculate_file_sha256(&post_path).unwrap_or_else(|_| "hash_unavailable".to_string());
-        (post_path.to_string_lossy().to_string(), hash)
+        match crate::capture::capture_masked_png_bytes() {
+            Ok((bytes, _, _)) => {
+                let _ = fs::write(&post_path, &bytes);
+                let hash = calculate_file_sha256(&post_path).unwrap_or_else(|_| "hash_unavailable".to_string());
+                (post_path.to_string_lossy().to_string(), hash)
+            }
+            Err(_) => (String::new(), "redacted_dropped".to_string()),
+        }
     } else {
         (String::new(), "skipped_policy_denied".to_string())
     };

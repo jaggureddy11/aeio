@@ -77,6 +77,69 @@ pub struct EphemeralFrame {
     pub mime: String,
 }
 
+/// Integer rectangle in physical capture pixel coordinates (top-left origin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Converts a logical-point accessibility rectangle `(lx, ly, lw, lh)` into physical
+/// capture pixel coordinates on a display with origin `(origin_x, origin_y)`, scale factor
+/// `scale_factor`, and pixel size `(frame_width, frame_height)`.
+///
+/// Clips cleanly to the frame bounds and returns `None` if the rectangle is degenerate
+/// or lies completely outside the display.
+pub fn map_logical_rect_to_capture_pixels(
+    lx: f64,
+    ly: f64,
+    lw: f64,
+    lh: f64,
+    origin_x: f64,
+    origin_y: f64,
+    scale_factor: f64,
+    frame_width: u32,
+    frame_height: u32,
+) -> Option<PixelRect> {
+    if !lx.is_finite() || !ly.is_finite() || !lw.is_finite() || !lh.is_finite() {
+        return None;
+    }
+    if lw <= 0.0 || lh <= 0.0 || frame_width == 0 || frame_height == 0 {
+        return None;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+
+    let rel_x0 = (lx - origin_x) * scale;
+    let rel_y0 = (ly - origin_y) * scale;
+    let rel_x1 = (lx + lw - origin_x) * scale;
+    let rel_y1 = (ly + lh - origin_y) * scale;
+
+    let fw = frame_width as f64;
+    let fh = frame_height as f64;
+
+    let x0 = rel_x0.floor().clamp(0.0, fw);
+    let y0 = rel_y0.floor().clamp(0.0, fh);
+    let x1 = rel_x1.ceil().clamp(0.0, fw);
+    let y1 = rel_y1.ceil().clamp(0.0, fh);
+
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    Some(PixelRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    })
+}
+
 /// Returns `(logical_width, logical_height, origin_x, origin_y, scale_factor)` for the main display.
 fn resolve_main_display_geometry(pixel_width: u32, pixel_height: u32) -> (u32, u32, f64, f64, f64) {
     #[cfg(target_os = "macos")]
@@ -322,12 +385,58 @@ mod macos {
         ) -> CFStringRef;
     }
 
+    type CGColorSpaceRef = *const c_void;
+    type CGContextRef = *mut c_void;
+    type CGFloat = f64;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: CGFloat,
+        y: CGFloat,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGSize {
+        width: CGFloat,
+        height: CGFloat,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12) = 0x4001
+    const K_CG_BITMAP_INFO_RGBA: u32 = 1 | (4 << 12);
+
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGMainDisplayID() -> CGDirectDisplayID;
         fn CGDisplayCreateImage(display_id: CGDirectDisplayID) -> CGImageRef;
         fn CGImageGetWidth(image: CGImageRef) -> usize;
         fn CGImageGetHeight(image: CGImageRef) -> usize;
+        fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CGColorSpaceRef,
+            bitmap_info: u32,
+        ) -> CGContextRef;
+        fn CGContextDrawImage(c: CGContextRef, rect: CGRect, image: CGImageRef);
+        fn CGContextSetRGBFillColor(
+            c: CGContextRef,
+            red: CGFloat,
+            green: CGFloat,
+            blue: CGFloat,
+            alpha: CGFloat,
+        );
+        fn CGContextFillRect(c: CGContextRef, rect: CGRect);
+        fn CGBitmapContextCreateImage(c: CGContextRef) -> CGImageRef;
     }
 
     #[link(name = "ImageIO", kind = "framework")]
@@ -371,22 +480,107 @@ mod macos {
         }
     }
 
-    /// Captures the main display in-process via CoreGraphics and encodes it via ImageIO
-    /// (zero subprocess spawn, zero temporary disk file).
-    ///
-    /// Supports UTIs such as `"public.png"` and `"public.jpeg"`.
-    pub fn capture_main_display(uti: &str) -> Result<(Vec<u8>, u32, u32), String> {
+    /// Paints solid black rectangles over `mask_rects` (top-left pixel coords) on a `CGImageRef`.
+    /// CoreGraphics bitmap contexts use a bottom-left origin, so Y is flipped per rectangle.
+    unsafe fn apply_masks_to_cgimage(
+        image: CGImageRef,
+        width: usize,
+        height: usize,
+        mask_rects: &[super::PixelRect],
+    ) -> Result<CFRef, String> {
+        let color_space = CFRef::from_owned(CGColorSpaceCreateDeviceRGB() as CFTypeRef)
+            .ok_or_else(|| "CGColorSpaceCreateDeviceRGB returned null".to_string())?;
+        let bytes_per_row = width
+            .checked_mul(4)
+            .ok_or_else(|| "Bitmap bytes_per_row overflow".to_string())?;
+        let ctx = CFRef::from_owned(CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            bytes_per_row,
+            color_space.as_ptr(),
+            K_CG_BITMAP_INFO_RGBA,
+        ) as CFTypeRef)
+        .ok_or_else(|| "CGBitmapContextCreate returned null".to_string())?;
+
+        let full_rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: width as f64,
+                height: height as f64,
+            },
+        };
+        CGContextDrawImage(ctx.as_ptr() as CGContextRef, full_rect, image);
+        CGContextSetRGBFillColor(ctx.as_ptr() as CGContextRef, 0.0, 0.0, 0.0, 1.0);
+
+        let h_f64 = height as f64;
+        for r in mask_rects {
+            let cg_y = (h_f64 - (r.y as f64 + r.height as f64)).max(0.0);
+            let rect = CGRect {
+                origin: CGPoint {
+                    x: r.x as f64,
+                    y: cg_y,
+                },
+                size: CGSize {
+                    width: r.width as f64,
+                    height: r.height as f64,
+                },
+            };
+            CGContextFillRect(ctx.as_ptr() as CGContextRef, rect);
+        }
+
+        CFRef::from_owned(CGBitmapContextCreateImage(ctx.as_ptr() as CGContextRef) as CFTypeRef)
+            .ok_or_else(|| "CGBitmapContextCreateImage returned null".to_string())
+    }
+
+    /// Captures the main display in-process via CoreGraphics, re-verifies visible window
+    /// bounds immediately after capture (masking the union of any window that moved,
+    /// resized, appeared, or disappeared), paints solid black rectangles over every
+    /// secure/unverified visible region, and encodes via ImageIO.
+    pub fn capture_main_display_guarded(
+        uti: &str,
+        pre_windows: &[crate::accessibility::VisibleWindowInfo],
+        scans: &[(u32, crate::accessibility::WindowMaskOutcome)],
+    ) -> Result<(Vec<u8>, u32, u32), String> {
         let uti_cstr = CString::new(uti).map_err(|e| format!("Invalid UTI string: {}", e))?;
         unsafe {
             let display_id = CGMainDisplayID();
-            let image = CFRef::from_owned(CGDisplayCreateImage(display_id))
+            let raw_image = CFRef::from_owned(CGDisplayCreateImage(display_id))
                 .ok_or_else(|| "CGDisplayCreateImage returned null".to_string())?;
 
-            let width = CGImageGetWidth(image.as_ptr());
-            let height = CGImageGetHeight(image.as_ptr());
+            // Re-list visible windows immediately after capture to catch any move/resize/popup
+            let post_windows = crate::accessibility::list_visible_windows().unwrap_or_default();
+            let logical_masks =
+                crate::accessibility::compute_masks_for_visible_windows(pre_windows, &post_windows, scans);
+
+            let width = CGImageGetWidth(raw_image.as_ptr());
+            let height = CGImageGetHeight(raw_image.as_ptr());
             if width == 0 || height == 0 {
                 return Err("CGDisplayCreateImage returned zero-dimension image".to_string());
             }
+
+            let w = u32::try_from(width).unwrap_or(u32::MAX);
+            let h = u32::try_from(height).unwrap_or(u32::MAX);
+
+            let (_lw, _lh, origin_x, origin_y, scale_factor) =
+                super::resolve_main_display_geometry(w, h);
+            let pixel_rects: Vec<super::PixelRect> = logical_masks
+                .iter()
+                .filter_map(|r| {
+                    super::map_logical_rect_to_capture_pixels(
+                        r.x, r.y, r.width, r.height, origin_x, origin_y, scale_factor, w, h,
+                    )
+                })
+                .collect();
+
+            let masked_holder;
+            let image_ptr = if pixel_rects.is_empty() {
+                raw_image.as_ptr()
+            } else {
+                masked_holder = apply_masks_to_cgimage(raw_image.as_ptr(), width, height, &pixel_rects)?;
+                masked_holder.as_ptr()
+            };
 
             let data = CFRef::from_owned(CFDataCreateMutable(std::ptr::null(), 0) as CFTypeRef)
                 .ok_or_else(|| "CFDataCreateMutable returned null".to_string())?;
@@ -408,7 +602,7 @@ mod macos {
 
             CGImageDestinationAddImage(
                 dest.as_ptr() as CGImageDestinationRef,
-                image.as_ptr(),
+                image_ptr,
                 std::ptr::null(),
             );
 
@@ -426,8 +620,6 @@ mod macos {
             }
 
             let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-            let w = u32::try_from(width).unwrap_or(u32::MAX);
-            let h = u32::try_from(height).unwrap_or(u32::MAX);
             Ok((bytes, w, h))
         }
     }
@@ -470,10 +662,10 @@ pub fn is_secure_input_active() -> bool {
     {
         #[link(name = "Carbon", kind = "framework")]
         extern "C" {
-            fn IsSecureEventInputEnabled() -> u8;
+            fn IsSecureEventInputEnabled() -> bool;
         }
         unsafe {
-            return IsSecureEventInputEnabled() != 0;
+            return IsSecureEventInputEnabled();
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -495,19 +687,44 @@ fn check_live_frame_privacy_gate() -> Result<(), String> {
     evaluate_frame_privacy_gate(bundle.as_deref(), secure_input)
 }
 
-/// Captures a single ephemeral PNG frame into memory, preferring in-process CoreGraphics on macOS
-/// and falling back to the CLI capture utility (with guaranteed temp-file cleanup) if needed.
+/// Captures a single ephemeral PNG frame into memory with fail-closed privacy gating
+/// and pixel-level masking of any `AXSecureTextField` rectangles before encoding.
+///
+/// Returns `Err` (dropping the frame) if the privacy gate fails or if secure-field
+/// rectangles cannot be read from the accessibility tree.
+pub fn capture_masked_png_bytes() -> Result<(Vec<u8>, u32, u32), String> {
+    capture_ephemeral_bytes()
+}
+
+/// Captures a single ephemeral PNG frame into memory, scanning ALL visible windows
+/// (not only the focused app) for secure fields and blacking out unverified or moved
+/// windows' visible regions before encoding.
 fn capture_ephemeral_bytes() -> Result<(Vec<u8>, u32, u32), String> {
     check_live_frame_privacy_gate()?;
+    let pre_windows = crate::accessibility::list_visible_windows()
+        .map_err(|e| format!("Frame dropped (fail closed): cannot list visible windows: {}", e))?;
+    let scans = crate::accessibility::scan_visible_windows(&pre_windows);
     let start = Instant::now();
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok((bytes, width, height)) = macos::capture_main_display("public.png") {
+        if let Ok((bytes, width, height)) =
+            macos::capture_main_display_guarded("public.png", &pre_windows, &scans)
+        {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             record_capture_telemetry("coregraphics_inproc", Some(elapsed_ms));
             return Ok((bytes, width, height));
         }
+    }
+
+    // Fail closed if ANY visible window needs masking and we cannot mask on the fallback backend
+    let fallback_masks =
+        crate::accessibility::compute_masks_for_visible_windows(&pre_windows, &pre_windows, &scans);
+    if !fallback_masks.is_empty() {
+        return Err(
+            "Frame dropped (fail closed): visible window requires masking and pixel masking is unavailable on fallback backend."
+                .to_string(),
+        );
     }
 
     let temp_dir = std::env::temp_dir().join("aeio_ephemeral_stream");
@@ -826,5 +1043,144 @@ mod tests {
         let st3 = get_screen_stream_status();
         assert_eq!(st3.capture_backend, "unavailable");
         assert_eq!(st3.last_capture_ms, None);
+    }
+
+    #[test]
+    fn test_map_logical_rect_to_capture_pixels() {
+        // 1x standard display
+        let r1 = map_logical_rect_to_capture_pixels(10.0, 20.0, 100.0, 30.0, 0.0, 0.0, 1.0, 1920, 1080);
+        assert_eq!(
+            r1,
+            Some(PixelRect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 30,
+            })
+        );
+
+        // 2x Retina display
+        let r2 = map_logical_rect_to_capture_pixels(100.5, 50.25, 200.0, 28.0, 0.0, 0.0, 2.0, 2560, 1600);
+        assert_eq!(
+            r2,
+            Some(PixelRect {
+                x: 201,
+                y: 100,
+                width: 400,
+                height: 57,
+            })
+        );
+
+        // Secondary display offset + partial clipping
+        let r3 = map_logical_rect_to_capture_pixels(1400.0, 10.0, 200.0, 40.0, 1440.0, 0.0, 2.0, 2560, 1600);
+        assert_eq!(
+            r3,
+            Some(PixelRect {
+                x: 0,
+                y: 20,
+                width: 320,
+                height: 80,
+            })
+        );
+
+        // Completely off-display or degenerate returns None
+        assert_eq!(
+            map_logical_rect_to_capture_pixels(2000.0, 10.0, 100.0, 20.0, 0.0, 0.0, 1.0, 1920, 1080),
+            None
+        );
+        assert_eq!(
+            map_logical_rect_to_capture_pixels(10.0, 10.0, 0.0, 20.0, 0.0, 0.0, 1.0, 1920, 1080),
+            None
+        );
+    }
+
+    #[test]
+    fn test_two_displays_map_background_browser_masks_per_display() {
+        // Simulated dual-display setup:
+        // Display 0 (Retina laptop): origin (0, 0), logical 1280x800, 2x -> 2560x1600
+        // Display 1 (External right): origin (1280, 0), logical 1920x1080, 1x -> 1920x1080
+        // Password rect spans across both displays (1180..1480, 200..240)
+        let d0 = map_logical_rect_to_capture_pixels(
+            1180.0, 200.0, 300.0, 40.0, 0.0, 0.0, 2.0, 2560, 1600,
+        );
+        let d1 = map_logical_rect_to_capture_pixels(
+            1180.0, 200.0, 300.0, 40.0, 1280.0, 0.0, 1.0, 1920, 1080,
+        );
+        assert_eq!(
+            d0,
+            Some(PixelRect {
+                x: 2360,
+                y: 400,
+                width: 200,
+                height: 80,
+            }),
+            "Display 0 must mask its visible 2x Retina slice of the spanning password field"
+        );
+        assert_eq!(
+            d1,
+            Some(PixelRect {
+                x: 0,
+                y: 200,
+                width: 200,
+                height: 40,
+            }),
+            "Display 1 must mask its visible 1x slice of the spanning password field"
+        );
+    }
+
+    #[test]
+    fn test_no_production_code_bypasses_masked_capture() {
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        collect_rs_files(&path, out);
+                    } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_root, &mut files);
+        assert!(!files.is_empty(), "Expected Rust source files under src/");
+
+        let mut violations = Vec::new();
+        for file in files {
+            let rel = file
+                .strip_prefix(&src_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            // Only capture/mod.rs (single masked choke point) and safety/screenshot.rs (OS primitive)
+            // may invoke low-level screen capture APIs.
+            if rel == "capture/mod.rs" || rel == "safety/screenshot.rs" {
+                continue;
+            }
+
+            let content = std::fs::read_to_string(&file).unwrap_or_default();
+            for (line_no, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains("capture_native_screenshot(")
+                    || trimmed.contains("Command::new(\"screencapture\")")
+                    || trimmed.contains("CGDisplayCreateImage(")
+                {
+                    violations.push(format!("{}:{}: {}", rel, line_no + 1, trimmed));
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Found unmasked screen capture bypass(es) outside capture/mod.rs:\n{}",
+            violations.join("\n")
+        );
     }
 }

@@ -218,7 +218,7 @@ describe('M0.5 Batch B — Item 10: Real before/after verification (else uncerta
     expect(clickRec?.verification).not.toBe('verified');
   });
 
-  it('marks verified when after-frame hash changes from before-frame hash', async () => {
+  it('marks verified when target region changes between before and after frames', async () => {
     globalDispatchTracker.clear();
     const runner = new SkydiveRunner();
     let frameNum = 0;
@@ -234,6 +234,7 @@ describe('M0.5 Batch B — Item 10: Real before/after verification (else uncerta
         hash: `hash-${++frameNum}`,
         base64: `frame-${frameNum}`,
       }),
+      regionDiffFn: async () => 0.12,
       decideNextStep: async () => {
         calls++;
         if (calls === 1) {
