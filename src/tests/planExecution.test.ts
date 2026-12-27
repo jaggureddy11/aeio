@@ -18,6 +18,7 @@ describe('Phase 2 — Agentic Multi-Step Execution Mode', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(ipc, 'saveChatMessage').mockResolvedValue();
+    vi.spyOn(ipc, 'issueActionApproval').mockResolvedValue('test-nonce-plan');
     setLocalHaltActive(false);
     resetLocalOverlayState();
     resetMockAuditLog();
