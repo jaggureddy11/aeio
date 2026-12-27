@@ -25,6 +25,7 @@ This document records the foundational and ongoing technical and architectural d
 17. [ADR-017: Open-Source `skydive-alternative` Hardening & Power Features (HUD Exclusion, Skills, Undo, Watch, Cost Guard)](#adr-017-open-source-skydive-alternative-hardening--power-features-hud-exclusion-skills-undo-watch-cost-guard)
 18. [ADR-018: Full End-to-End Integration, Security Hardening & Production Build Readiness](#adr-018-full-end-to-end-integration-security-hardening--production-build-readiness)
 19. [ADR-019: Final 5-Gap Closure (In-Process Capture, Full-Duplex Voice, Win/Linux AX, SQLite Allowlist, Nonces & Benchmarks)](#adr-019-final-5-gap-closure-in-process-capture-full-duplex-voice-winlinux-ax-sqlite-allowlist-nonces--benchmarks)
+20. [ADR-020: M0.5 Batch A Truth Reconciliation & Safety Enforcement](#adr-020-m05-batch-a-truth-reconciliation--safety-enforcement)
 
 ---
 
@@ -280,4 +281,25 @@ This document records the foundational and ongoing technical and architectural d
   5. **Real Benchmarks & Checksummed Release CI (`scripts/benchmark.mjs`, `BENCHMARKS.md`, `.github/workflows/release.yml`):** Measured and committed actual artifact sizes (`11.62 MB` release binary) and hot-path latencies (`evaluateTier1` `0.0055 ms` p50, `maskSensitiveText` `0.0046 ms` p50, `scanPromptInjection` `0.0018 ms` p50, `computeFrameSignature` `0.0174 ms` p50), and upgraded release CI to 4 OS targets (`macos-aarch64`, `macos-x86_64`, `windows-x86_64`, `linux-x86_64`) with automated `SHA256SUMS.txt`.
 - **Why This Approach:**
   Every improvement ships zero new heavy dependencies, stays cross-platform, adds automated verification, and documents only real measured numbers.
+
+---
+
+### ADR-020: M0.5 Batch A Truth Reconciliation & Safety Enforcement
+
+- **What Actually Works (Verified on Production Call Paths):**
+  1. **Unified Fail-Closed OS Gate (`2f0767f`):** `enforce_os_action_gate()` in Rust guards `inject_text_to_active_app`, `capture_selected_text_from_active_app`, `simulate_key_press`, `simulate_scroll`, `open_app`, and `focus_app`. `RealtimeDuplexSession`, `skillStore.replaySkill`, and `undoStack.undoLast` enforce kill-switch, paused/halted session, and Tier-1/2 safety checks before dispatching.
+  2. **Single-Use SHA-256 Approval Nonces (`4b8729e`):** Rust `validate_action_policy` rejects Medium/High risk actions without a valid, unused `approval_nonce` even when `operator_approved: true`. Frontend `inputDriver.ts` and `chatStore.ts` compute matching SHA-256 digests and obtain single-use nonces via `issueActionApproval()`.
+  3. **Emergency Stop Propagates to Live Voice & Tasks (`b9b0642`):** Added `subscribeKillSwitch()`, wired `RealtimeDuplexSession` to kill-switch/session halt/pause and `globalBargeInController` hooks (interrupts voice + cancels `SkydiveRunner`), and updated `Esc×2` in `App.tsx` to stop active Live Duplex sessions even when `SkydiveSession` is `idle`.
+  4. **Real `CostGuard` Usage Accounting (`7be58a8`):** `orchestrateChat()` records conservative token-to-USD spend on cloud calls; `RealtimeDuplexSession` records `usage` events and automatically stops the session when the cap is exceeded.
+  5. **Fail-Closed Frame Privacy Gate, Main Window Exclusion & Audit Retention (`e13382d`):** `evaluate_frame_privacy_gate()` drops frames when secure input is active, a hard-blocked app is active, or the active bundle ID cannot be determined. `main` window now calls `exclude_window_from_capture`. `execute_action_with_visual_audit` skips writing PNGs when redacted/dropped and auto-prunes receipts + screenshots to `DEFAULT_AUDIT_RETENTION_KEEP = 50`.
+- **Known Limitations Still Open (Explicitly Deferred to Batch B / M2):**
+  - Pixel-level blurring of unfocused password boxes inside non-sensitive apps is not implemented yet (currently protected via `IsSecureEventInputEnabled()` + hard-blocked app exclusion + fail-closed indeterminate drop).
+  - Retina physical-pixel → logical-point conversion per display/origin (Batch B #6).
+  - Strict `element_index` validation rejecting missing/invalid indices instead of defaulting to `0` (Batch B #7).
+  - `SkydiveRunner` auto-starting `globalLiveScreenStream`, attaching compressed images to its default planner, and mapping back to logical screen points (Batch B #8).
+  - Stale-frame and moved-target rejection before dispatch (Batch B #9).
+  - Real before/after post-action verification replacing optimistic `'verified'` (Batch B #10).
+  - Mouse override drag/scroll detection and removing the 500ms agent-event blind window (Batch B #11).
+  - Updating OpenAI Realtime (`gpt-realtime-2.1` GA) and Gemini Live (`gemini-live-*` / `realtimeInput.audio`+`video` / `setupComplete`) adapters with reconnect handling (Batch B #12).
+  - Sending screen frames into the live voice session (M2).
 
