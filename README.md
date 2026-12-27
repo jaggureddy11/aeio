@@ -17,7 +17,7 @@ Local-first macOS desktop AI assistant built with **Tauri v2**, **Rust**, and **
 - **Guarded screen capture**: Every capture path (live stream, `Cmd+Shift+O`, `capture_screen`, visual audit trail) passes through one choke point (`capture_masked_png_bytes()`). Masks `AXSecureTextField` rects across all visible windows (front and background), blacks out hard-blocked apps and non-safe floating layers (e.g. Notification Center OTP banners), re-checks window bounds post-capture, and skips Aeio's own PID.
 - **Target-scoped verification**: `SkydiveRunner` checks AX element state changes or cropped region diffs near the target instead of global screen hashes.
 - **Local memory**: SQLite + `sqlite-vec` hybrid retrieval (full 157/157 Rust test suite including 5k and 50k synthetic benchmarks).
-- **AudioWorklet PCM16 capture**: Same-origin `/pcm16-processor.js` (`16 kHz` mono, `en-IN`) loads cleanly under production CSP (`script-src 'self'; worker-src 'self'`).
+- **AudioWorklet PCM16 capture**: Same-origin `/pcm16-processor.js` (`16 kHz` mono, `en-IN`) loads cleanly under production CSP (`script-src 'self'; worker-src 'self'`). All live mic buttons (`ChatInput`, `VoiceHUD` orb & Live Duplex toggle, and `DynamicIslandNotchWindow` mic) route directly to `globalRealtimeDuplexSession` and show clear errors when an API key or mic permission is missing. Browser `SpeechRecognition` and the non-functional Wake-Word UI buttons have been removed.
 - **UI**: Fixed macOS overlay traffic-light clearance above the sidebar header; logical notch sizing below the camera notch; cross-window message/error sync; real error banner titles.
 
 ## Setup (macOS)

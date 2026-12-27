@@ -13,10 +13,8 @@ import {
   Send,
   FileEdit,
   AlertTriangle,
-  Radio,
 } from 'lucide-react';
 import {
-  globalVoiceEngine,
   VoiceState,
   matchAndExecuteFastAction,
   speakJARVISFeedback,
@@ -67,7 +65,6 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
   );
 
   const sendMessage = useChatStore((state) => state.sendMessage);
-  const { wakeWordEnabled, toggleWakeWord } = useVoiceStore();
   const currentModeRef = useRef<VoiceHUDMode>(mode);
   currentModeRef.current = mode;
   const isDuplexActive = duplexState.status === 'live' || duplexState.status === 'connecting';
@@ -91,16 +88,20 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
     const current = globalRealtimeDuplexSession.getState();
     if (current.status === 'live' || current.status === 'connecting') {
       globalRealtimeDuplexSession.stop();
-      if (isOpen) {
-        globalVoiceEngine.startListening();
-      }
+      setVoiceState('idle');
       return;
     }
 
-    globalVoiceEngine.stopListening();
     setFeedback(null);
     await globalRealtimeDuplexSession.start();
-  }, [isOpen]);
+    const after = globalRealtimeDuplexSession.getState();
+    if (after.error) {
+      setFeedback(after.error);
+      setVoiceState('idle');
+    } else if (after.status === 'live') {
+      setVoiceState('listening');
+    }
+  }, []);
 
   const processCommand = useCallback(
     async (text: string, source: 'voice' | 'text' = 'voice') => {
@@ -145,7 +146,6 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
                 if (isOpen) {
                   setFeedback(null);
                   setTranscript('');
-                  globalVoiceEngine.startListening();
                 }
               }, 1200);
             });
@@ -170,7 +170,6 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
                 if (isOpen) {
                   setFeedback(null);
                   setTranscript('');
-                  globalVoiceEngine.startListening();
                 }
               }, 1200);
             });
@@ -284,7 +283,6 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
                 if (isOpen) {
                   setFeedback(null);
                   setTranscript('');
-                  globalVoiceEngine.startListening();
                 }
               }, 1200);
             }
@@ -327,52 +325,27 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
   useEffect(() => {
     if (!isOpen) {
       globalRealtimeDuplexSession.stop();
-      globalVoiceEngine.stopListening();
       globalAutonomousRunner.cancel();
       globalBargeInController.setAssistantSpeaking(false);
       globalBargeInController.setTaskActive(false);
+      setVoiceState('idle');
       setTranscript('');
       setFeedback(null);
       setActiveStepText(null);
       setPendingApproval(null);
+      setStatusNotice(null);
       return;
     }
 
-    const unsubState = globalVoiceEngine.onStateChange((state) => {
-      setVoiceState(state);
-    });
-
-    const unsubStatus = globalVoiceEngine.onStatus((status) => {
-      setStatusNotice(status);
-    });
-
-    const unsubTranscript = globalVoiceEngine.onTranscript(async (text, isFinal) => {
-      if (isDuplexActiveRef.current) return;
-      setTranscript(text);
-
-      if (!isFinal && text.trim().length > 0 && globalBargeInController.isAssistantSpeaking()) {
-        globalBargeInController.triggerBargeIn('voice_speech', { text });
-      }
-
-      if (isFinal && text.trim().length > 0) {
-        await processCommand(text, 'voice');
-      }
-    });
-
-    // Automatically execute pending hands-free voice command if triggered by wake-word
+    // Automatically execute pending voice command if passed in when opening VoiceHUD
     const pendingCmd = useVoiceStore.getState().consumePendingCommand();
     if (pendingCmd && pendingCmd.trim().length > 0) {
       setTranscript(pendingCmd);
-      processCommand(pendingCmd);
-    } else if (!isDuplexActiveRef.current) {
-      globalVoiceEngine.startListening();
+      void processCommand(pendingCmd);
     }
 
     return () => {
-      unsubState();
-      unsubStatus();
-      unsubTranscript();
-      globalVoiceEngine.stopListening();
+      globalRealtimeDuplexSession.stop();
     };
   }, [isOpen, processCommand]);
 
@@ -525,16 +498,6 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
               <span className="wake-word-label" style={{ marginLeft: 0 }}>
                 {duplexState.status === 'connecting' ? 'Connecting...' : 'Live Duplex'}
               </span>
-            </button>
-            <button
-              type="button"
-              className={`voice-hud-action-btn ${wakeWordEnabled ? 'active' : ''}`}
-              onClick={toggleWakeWord}
-              title={wakeWordEnabled ? 'Wake-Word Active ("Hey Aeio" enabled)' : 'Turn On Wake-Word ("Hey Aeio")'}
-              aria-label="Toggle Wake Word"
-            >
-              <Radio size={14} className={wakeWordEnabled ? 'pulsing' : ''} />
-              <span className="wake-word-label">{wakeWordEnabled ? 'Hey Aeio' : 'Wake-Word'}</span>
             </button>
             <button
               type="button"
@@ -695,21 +658,23 @@ export const VoiceHUD: React.FC<Props> = ({ isOpen, onClose }) => {
                 globalRealtimeDuplexSession.setMuted(!duplexState.isMuted);
                 return;
               }
-              if (isListening) {
-                globalVoiceEngine.stopListening();
-              } else {
-                setFeedback(null);
-                globalVoiceEngine.startListening();
-              }
+              void handleToggleDuplex();
             }}
             title={
               duplexState.status === 'live'
                 ? duplexState.isMuted
                   ? 'Click to unmute Live Duplex'
                   : 'Click to mute Live Duplex'
-                : isListening
-                ? 'Click to pause listening'
-                : 'Click to start listening'
+                : duplexState.status === 'connecting'
+                ? 'Connecting Live Duplex (click to cancel)'
+                : 'Click to start Live Duplex voice (Gemini Live / OpenAI Realtime)'
+            }
+            aria-label={
+              duplexState.status === 'live'
+                ? duplexState.isMuted
+                  ? 'Unmute voice microphone'
+                  : 'Mute voice microphone'
+                : 'Start Live Duplex voice'
             }
           >
             {duplexState.status === 'live' && !duplexState.isMuted ? (

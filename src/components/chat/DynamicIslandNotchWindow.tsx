@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Mic,
   MicOff,
-  Radio,
   Maximize2,
   Minimize2,
   X,
@@ -25,7 +24,11 @@ import {
   Lock,
   Columns,
 } from 'lucide-react';
-import { globalVoiceEngine, VoiceState, matchAndExecuteFastAction, speakJARVISFeedback } from '../../lib/voice/voiceEngine';
+import { VoiceState } from '../../lib/voice/voiceEngine';
+import {
+  globalRealtimeDuplexSession,
+  type RealtimeSessionState,
+} from '../../lib/voice/realtimeSession';
 import { globalProactiveCopilot, ProactiveNudge } from '../../lib/agent/proactiveCopilot';
 import { globalProactiveHeartbeat } from '../../lib/agent/proactiveHeartbeat';
 import { inspectActiveScreen } from '../../lib/vision/screenInspector';
@@ -57,6 +60,9 @@ import { chatWithActiveProvider } from '../../lib/providers/providerRegistry';
 export const DynamicIslandNotchWindow: React.FC = () => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
+  const [duplexState, setDuplexState] = useState<RealtimeSessionState>(() =>
+    globalRealtimeDuplexSession.getState()
+  );
   const [transcript, setTranscript] = useState('');
   const [activeStepText, setActiveStepText] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -68,10 +74,10 @@ export const DynamicIslandNotchWindow: React.FC = () => {
   const [activeWindow, setActiveWindow] = useState<WindowContextInfo | null>(null);
   const [volumeStatus, setVolumeStatus] = useState<VolumeStatus | null>(null);
 
-  const { wakeWordEnabled, toggleWakeWord, vadSpeaking } = useVoiceStore();
+  const { vadSpeaking } = useVoiceStore();
   const sendMessage = useChatStore((state) => state.sendMessage);
 
-  const isListening = voiceState === 'listening';
+  const isListening = duplexState.status === 'live' && !duplexState.isMuted;
   const isExpandedRef = useRef(isExpanded);
   isExpandedRef.current = isExpanded;
 
@@ -163,7 +169,7 @@ export const DynamicIslandNotchWindow: React.FC = () => {
   };
 
   const handleClose = async () => {
-    globalVoiceEngine.stopListening();
+    globalRealtimeDuplexSession.stop();
     await hideNotchWindow().catch(() => {});
   };
 
@@ -185,12 +191,23 @@ export const DynamicIslandNotchWindow: React.FC = () => {
     }
   };
 
-  const handleToggleMic = () => {
-    if (isListening) {
-      globalVoiceEngine.stopListening();
-    } else {
-      setFeedback(null);
-      globalVoiceEngine.startListening();
+  const handleToggleMic = async () => {
+    const current = globalRealtimeDuplexSession.getState();
+    if (current.status === 'live' || current.status === 'connecting') {
+      globalRealtimeDuplexSession.stop();
+      setVoiceState('idle');
+      return;
+    }
+    setFeedback(null);
+    await globalRealtimeDuplexSession.start();
+    const after = globalRealtimeDuplexSession.getState();
+    if (after.error) {
+      setFeedback(after.error);
+      emitSharedMessage('assistant', after.error);
+      setVoiceState('idle');
+      playSystemEarcon('error').catch(() => {});
+    } else if (after.status === 'live') {
+      setVoiceState('listening');
     }
   };
 
@@ -278,87 +295,26 @@ export const DynamicIslandNotchWindow: React.FC = () => {
     }
   };
 
-  // Wire Voice Engine & Proactive Copilot listeners
+  // Wire Live Duplex Realtime Session & Proactive Copilot listeners
   useEffect(() => {
     const unsubNudge = globalProactiveCopilot.subscribe((n) => {
       setNudge(n);
     });
 
-    const unsubState = globalVoiceEngine.onStateChange((state) => {
-      setVoiceState(state);
-    });
-
-    const unsubTranscript = globalVoiceEngine.onTranscript(async (text, isFinal) => {
-      setTranscript(text);
-
-      if (isFinal) {
-        const cleanedTranscript = text.trim();
-        // Ignore empty or single-character noise fragments instead of acting on a guess.
-        if (cleanedTranscript.length < 2) {
-          setFeedback('Could not hear clearly. Please repeat.');
-          setVoiceState('idle');
-          return;
-        }
+    const unsubDuplex = globalRealtimeDuplexSession.subscribe((st) => {
+      setDuplexState(st);
+      if (st.lastTranscript) {
+        setTranscript(st.lastTranscript);
+      }
+      if (st.status === 'live') {
+        setVoiceState('listening');
+      } else if (st.status === 'connecting') {
         setVoiceState('processing');
-        playSystemEarcon('processing').catch(() => {});
-
-        try {
-          // 1. Fast-path deterministic directive check
-          const fastResult = await matchAndExecuteFastAction(text);
-          if (fastResult?.handledDeterministically) {
-            const isErr = fastResult.actionType.endsWith('_error');
-            setFeedback(fastResult.feedbackText);
-            emitSharedMessage('user', text);
-            emitSharedMessage('assistant', fastResult.feedbackText);
-            setVoiceState(isErr ? 'idle' : 'speaking');
-            playSystemEarcon(isErr ? 'error' : 'success').catch(() => {});
-            if (isErr) {
-              speakJARVISFeedback(fastResult.feedbackText, () => {
-                setVoiceState('idle');
-              });
-            }
-            setTimeout(() => {
-              setFeedback(null);
-              setVoiceState('idle');
-              setTranscript('');
-            }, 5000);
-            return;
-          }
-
-          // 2. Complex or Agentic Task: open main window to show live progress & thoughts
-          showMainWindow().catch(() => {});
-
-          await sendMessage(text, { autoApproveSafeTools: true });
-
-          const chatState = useChatStore.getState();
-          if (chatState.error) {
-            setFeedback(chatState.error);
-            setVoiceState('idle');
-            playSystemEarcon('error').catch(() => {});
-            return;
-          }
-          const lastAssistant = [...chatState.messages].reverse().find((m) => m.role === 'assistant');
-          const report = lastAssistant?.content || 'No response received from the active model.';
-
-          setFeedback(report);
-          setVoiceState('speaking');
-          playSystemEarcon('success').catch(() => {});
-          speakJARVISFeedback(report, () => {
-            setVoiceState('idle');
-          });
-
-          setTimeout(() => {
-            setFeedback(null);
-            setVoiceState('idle');
-            setTranscript('');
-          }, 4000);
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setFeedback(`Failed: ${msg}`);
-          emitSharedMessage('assistant', `Failed: ${msg}`);
-          setVoiceState('idle');
-          playSystemEarcon('error').catch(() => {});
-        }
+      } else {
+        setVoiceState('idle');
+      }
+      if (st.error) {
+        setFeedback(st.error);
       }
     });
 
@@ -406,8 +362,8 @@ export const DynamicIslandNotchWindow: React.FC = () => {
 
     return () => {
       unsubNudge();
-      unsubState();
-      unsubTranscript();
+      unsubDuplex();
+      globalRealtimeDuplexSession.stop();
       if (unlistenStep) unlistenStep();
       if (unlistenHealth) unlistenHealth();
     };
@@ -497,12 +453,12 @@ export const DynamicIslandNotchWindow: React.FC = () => {
               </div>
             ) : (
               <span className="dynamic-island-status-text idle">
-                {isListening
+                {duplexState.status === 'connecting'
+                  ? 'Connecting Live Duplex...'
+                  : isListening
                   ? 'Listening for command...'
                   : vadSpeaking
                   ? 'Voice detected...'
-                  : wakeWordEnabled
-                  ? 'Hey Aeio active'
                   : 'Aeio Ambient Notch'}
               </span>
             )}
@@ -510,16 +466,6 @@ export const DynamicIslandNotchWindow: React.FC = () => {
 
           {/* Right: Actions */}
           <div className="dynamic-island-right">
-            <button
-              type="button"
-              className={`dynamic-island-action-btn ${wakeWordEnabled ? 'active' : ''}`}
-              onClick={toggleWakeWord}
-              title={wakeWordEnabled ? 'Wake-word enabled ("Hey Aeio")' : 'Enable "Hey Aeio" wake-word'}
-              aria-label="Toggle Wake Word"
-            >
-              <Radio size={13} className={wakeWordEnabled ? 'pulsing' : ''} />
-            </button>
-
             <button
               type="button"
               className="dynamic-island-action-btn"
