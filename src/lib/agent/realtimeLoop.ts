@@ -39,7 +39,7 @@ import {
   wrapUntrustedScreenContext,
 } from '../safety/twoTierSafety';
 import { ActionIntent, RiskLevel } from '../types/actionIntent';
-import { getAccessibilityTree, isTauri, performAccessibilityAction } from '../ipc';
+import { getAccessibilityTree, isTauri, performAccessibilityAction, parseElementIndex } from '../ipc';
 import { orchestrateChat, ProviderMessage } from '../providers';
 import { globalLiveScreenStream } from '../vision/liveScreenStream';
 import { isDestructiveCommandClient, isGuiActionDestructive, normalizeToolName } from './plan';
@@ -902,10 +902,10 @@ export class SkydiveRunner {
           const actionPromise = opts.executeAction
             ? opts.executeAction(decision, { stepNumber: nextStepNumber, signal })
             : normalizedTool === 'ax_press' || normalizedTool === 'perform_accessibility_action'
-            ? performAccessibilityAction(
-                Number(actionArgs.elementIndex ?? actionArgs.index ?? 0),
-                String(actionArgs.action || 'AXPress')
-              )
+            ? (async () => {
+                const idx = parseElementIndex(actionArgs);
+                return await performAccessibilityAction(idx, String(actionArgs.action || 'AXPress'));
+              })()
             : executeAgentTool(normalizedTool, actionArgs);
 
           const actionResult = await actionPromise;

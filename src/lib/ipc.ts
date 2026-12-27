@@ -1324,6 +1324,28 @@ export async function getAccessibilityTree(
   return invoke<AXTreeSnapshot>('get_accessibility_tree', { maxDepth, maxElements });
 }
 
+/**
+ * Strictly parses an accessibility element index from tool arguments.
+ * Accepts `element_index`, `elementIndex`, or `index`.
+ * Throws (fails closed) if missing, non-integer, NaN, or negative — never defaults to 0.
+ */
+export function parseElementIndex(args: Record<string, unknown>): number {
+  const raw =
+    args.element_index !== undefined
+      ? args.element_index
+      : args.elementIndex !== undefined
+      ? args.elementIndex
+      : args.index;
+  if (raw === undefined || raw === null || raw === '') {
+    throw new Error('Missing required element_index for accessibility action.');
+  }
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isInteger(num) || num < 0) {
+    throw new Error(`Invalid element_index "${String(raw)}": must be a non-negative integer.`);
+  }
+  return num;
+}
+
 export async function performAccessibilityAction(
   elementIndex: number,
   action = 'AXPress'

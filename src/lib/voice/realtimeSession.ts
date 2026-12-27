@@ -6,7 +6,7 @@
  * unified turn timeline coordination.
  */
 
-import { getApiKey, hasApiKey, performAccessibilityAction } from '../ipc';
+import { getApiKey, hasApiKey, performAccessibilityAction, parseElementIndex } from '../ipc';
 import {
   createRealtimeClient,
   stripDataUrlPrefix,
@@ -908,7 +908,15 @@ export class RealtimeDuplexSession {
       }
 
       case 'ax_press': {
-        const elementIndex = Number(args.element_index ?? args.elementIndex ?? 0);
+        let elementIndex: number;
+        try {
+          elementIndex = parseElementIndex(args);
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Invalid element_index.',
+          };
+        }
         const action = typeof args.action === 'string' ? args.action : 'AXPress';
         return await performAccessibilityAction(elementIndex, action);
       }

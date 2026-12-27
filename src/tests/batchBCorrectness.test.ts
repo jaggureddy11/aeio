@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { groundElementOnScreen } from '../lib/agent/tools/guiVisionTool';
 import { useSettingsStore } from '../stores/settingsStore';
+import { RealtimeDuplexSession } from '../lib/voice/realtimeSession';
+import { SkydiveRunner } from '../lib/agent/realtimeLoop';
+import * as ipc from '../lib/ipc';
 
 describe('M0.5 Batch B — Item 6: Pixel to logical point conversion per display', () => {
   beforeEach(() => {
@@ -25,5 +28,62 @@ describe('M0.5 Batch B — Item 6: Pixel to logical point conversion per display
 
     expect(res.coordinate.x).toBe(2160);
     expect(res.coordinate.y).toBe(450);
+  });
+});
+
+describe('M0.5 Batch B — Item 7: Strict element_index parsing (never default to 0)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('rejects missing/invalid element_index in RealtimeDuplexSession instead of pressing 0', async () => {
+    const axSpy = vi.spyOn(ipc, 'performAccessibilityAction').mockResolvedValue({
+      success: true,
+      action: 'AXPress',
+      element_index: 0,
+      message: 'ok',
+    });
+    const session = new RealtimeDuplexSession();
+    const runTool = (session as unknown as {
+      executeDefaultTool: (name: string, args: Record<string, unknown>) => Promise<unknown>;
+    }).executeDefaultTool.bind(session);
+
+    const missing = await runTool('ax_press', {});
+    expect(missing).toMatchObject({ ok: false });
+    const neg = await runTool('ax_press', { element_index: -2 });
+    expect(neg).toMatchObject({ ok: false });
+    const nan = await runTool('ax_press', { element_index: 'abc' });
+    expect(nan).toMatchObject({ ok: false });
+    expect(axSpy).not.toHaveBeenCalled();
+  });
+
+  it('passes snake_case element_index accurately in SkydiveRunner instead of defaulting to 0', async () => {
+    const axSpy = vi.spyOn(ipc, 'performAccessibilityAction').mockResolvedValue({
+      success: true,
+      action: 'AXPress',
+      element_index: 5,
+      message: 'pressed',
+    });
+    const runner = new SkydiveRunner();
+    let calls = 0;
+    await runner.run('Press button 5', {
+      executionMode: 'do',
+      speedMode: 'fastest',
+      captureFrame: async () => null,
+      decideNextStep: async () => {
+        calls++;
+        if (calls === 1) {
+          return {
+            thought: 'Press element 5',
+            tool: 'ax_press',
+            args: { element_index: 5, action: 'AXPress' },
+            riskLevel: 'Low',
+          };
+        }
+        return { thought: 'Done', tool: 'finish', args: {}, done: true, summary: 'ok' };
+      },
+    });
+
+    expect(axSpy).toHaveBeenCalledWith(5, 'AXPress');
   });
 });
