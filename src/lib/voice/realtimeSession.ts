@@ -24,6 +24,7 @@ import { isHaltActive, subscribeKillSwitch } from '../safety/killSwitch';
 import { globalSkydiveSession } from '../safety/skydiveSession';
 import { globalPrivacyRetention, globalCostGuard } from '../safety/privacyRetention';
 import { globalSkydiveRunner } from '../agent/realtimeLoop';
+import { PCM16_WORKLET_NAME, registerPcm16Worklet } from './pcm16Worklet';
 
 export type RealtimeSessionStatus = 'idle' | 'connecting' | 'live' | 'error' | 'closed';
 
@@ -533,9 +534,34 @@ export class RealtimeDuplexSession {
       }
 
       const source = audioCtx.createMediaStreamSource(stream);
-      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       const zeroGain = audioCtx.createGain();
       zeroGain.gain.value = 0;
+
+      // Prefer modern AudioWorklet (16kHz PCM16 mono) for Gemini Live / OpenAI Realtime.
+      const workletReady = await registerPcm16Worklet(audioCtx).catch(() => false);
+      if (workletReady && !this.isStopping && this.client && this.client.isConnected()) {
+        const workletNode = new AudioWorkletNode(audioCtx, PCM16_WORKLET_NAME);
+        workletNode.port.onmessage = (event: MessageEvent) => {
+          if (this.isStopping || this.state.isMuted || !this.client || !this.client.isConnected()) {
+            return;
+          }
+          const buffer = event.data as ArrayBuffer;
+          if (!buffer || buffer.byteLength === 0) return;
+          const pcmBytes = new Uint8Array(buffer);
+          this.client.sendAudioChunk(bytesToBase64(pcmBytes));
+        };
+        source.connect(workletNode);
+        workletNode.connect(zeroGain);
+        zeroGain.connect(audioCtx.destination);
+        this.micStream = stream;
+        this.micContext = audioCtx;
+        this.micSource = source;
+        this.micProcessor = workletNode as unknown as ScriptProcessorNode;
+        this.micSink = zeroGain;
+        return;
+      }
+
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
 
       processor.onaudioprocess = (event: AudioProcessingEvent) => {
         if (this.isStopping || this.state.isMuted || !this.client || !this.client.isConnected()) {

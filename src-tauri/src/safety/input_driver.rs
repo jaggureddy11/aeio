@@ -206,23 +206,6 @@ pub fn enforce_os_action_gate(
                 action_label, normalized
             ));
         }
-        // In non-test runs, also require explicit allowlist membership for app focus
-        // unless it is an http/https URL (checked separately by caller).
-        #[cfg(not(test))]
-        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
-            if !config.allowlist.contains(&normalized) {
-                let name_matches = config
-                    .allowlist
-                    .iter()
-                    .any(|entry| entry == &normalized || entry.ends_with(&format!(".{}", normalized)));
-                if !name_matches {
-                    return Err(format!(
-                        "Action '{}' refused by security policy: '{}' is not in the user allowlist.",
-                        action_label, normalized
-                    ));
-                }
-            }
-        }
         return Ok(());
     }
 
@@ -244,12 +227,6 @@ pub fn enforce_os_action_gate(
         if is_hard_blocked(&bundle) {
             return Err(format!(
                 "Action '{}' refused by security policy: active app '{}' is hard-blocked.",
-                action_label, bundle
-            ));
-        }
-        if !config.allowlist.contains(&bundle) {
-            return Err(format!(
-                "Action '{}' refused by security policy: active app '{}' is not in the user allowlist.",
                 action_label, bundle
             ));
         }
@@ -289,15 +266,9 @@ pub fn validate_action_policy(
         ));
     }
 
-    // Check 5: User Permitted Allowlist (Default empty)
-    if !config.allowlist.contains(&bundle) {
-        return Err(format!(
-            "Action refused by security policy: Target application '{}' is not present in the user allowlist.",
-            bundle
-        ));
-    }
-
-    // Check 6: Risk Classification & Single-Use Nonce Approval Gate (fail closed)
+    // Check 5: Risk Classification & Single-Use Nonce Approval Gate (fail closed)
+    // Normal non-hard-blocked apps work with no allowlist for low-risk input;
+    // delete/send/payment/credential/security actions always require a single-use approval nonce.
     let risk = classify_action_risk(&request.intent);
     if risk != RiskLevel::Low {
         let nonce = request.approval_nonce.as_deref().ok_or_else(|| {
@@ -546,17 +517,18 @@ mod tests {
     }
 
     #[test]
-    fn test_action_policy_refuses_non_allowlisted_application() {
+    fn test_normal_unallowlisted_app_works_but_delete_send_payment_security_require_nonce() {
         let _guard = SAFETY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_kill_switch();
         reset_config_for_tests();
         set_master_toggle(true);
 
-        let req = SimulatedActionRequest {
+        // Low-risk navigation on a normal unallowlisted app MUST pass with no allowlist entry
+        let ok_req = SimulatedActionRequest {
             intent: ActionIntent {
-                natural_language_intent: "Click window".to_string(),
-                target_app_bundle_id: "com.random.unapprovedapp".to_string(),
-                target_element_description: "window area".to_string(),
+                natural_language_intent: "Click document area".to_string(),
+                target_app_bundle_id: "com.random.normalapp".to_string(),
+                target_element_description: "editor area".to_string(),
                 intended_state_change: IntendedStateChange::Navigate,
             },
             action: ComputerAction::Move { x: 50, y: 50 },
@@ -565,10 +537,41 @@ mod tests {
             operator_approved: false,
             approval_nonce: None,
         };
+        assert!(validate_action_policy(&ok_req).is_ok());
 
-        let result = validate_action_policy(&req);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("not present in the user allowlist"));
+        // Delete, send, payment, and security actions MUST still require a single-use approval_nonce
+        for intent_text in &[
+            "Delete this draft email",
+            "Send email to Alice",
+            "Pay $50 invoice now",
+            "Change system security permission",
+        ] {
+            let high_req = SimulatedActionRequest {
+                intent: ActionIntent {
+                    natural_language_intent: intent_text.to_string(),
+                    target_app_bundle_id: "com.apple.mail".to_string(),
+                    target_element_description: "action button".to_string(),
+                    intended_state_change: IntendedStateChange::Navigate,
+                },
+                action: ComputerAction::Click {
+                    x: 100,
+                    y: 100,
+                    button: "left".to_string(),
+                    double: false,
+                },
+                step_number: 1,
+                total_steps: 1,
+                operator_approved: true,
+                approval_nonce: None,
+            };
+            let res = validate_action_policy(&high_req);
+            assert!(
+                res.is_err(),
+                "Expected confirmation nonce required for '{}', got Ok",
+                intent_text
+            );
+            assert!(res.unwrap_err().contains("requires a single-use approval_nonce"));
+        }
 
         reset_config_for_tests();
         reset_kill_switch();

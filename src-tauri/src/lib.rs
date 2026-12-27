@@ -84,12 +84,22 @@ pub fn run() {
             let memory_manager = memory::MemoryManager::new(&app_data_dir)?;
             match memory_manager.db().load_computer_control_config() {
                 Ok(Some((enabled, allowlist))) => {
+                    // Migrate legacy saved configs so Computer Control is ON out of the box.
+                    let migrated_enabled = if !enabled {
+                        eprintln!("[Aeio] Migrating saved computer_control_config enabled=false -> true");
+                        let _ = memory_manager.db().save_computer_control_config(true, &allowlist);
+                        true
+                    } else {
+                        true
+                    };
                     safety::hydrate_computer_control_config(safety::ComputerControlConfig {
-                        enabled,
+                        enabled: migrated_enabled,
                         allowlist,
                     });
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    let _ = memory_manager.db().save_computer_control_config(true, &[]);
+                }
                 Err(e) => {
                     eprintln!("[Aeio] Failed to load persisted computer control config: {}", e);
                 }

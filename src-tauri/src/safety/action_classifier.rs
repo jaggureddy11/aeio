@@ -81,6 +81,9 @@ pub fn classify_action_risk_with_allowlist(
                 "password", "keychain", "credential", "private key", "seed phrase",
                 "sudo ", "chmod ", "rm -rf", "delete account", "format disk",
                 "system preference", "system setting", "security & privacy",
+                "delete", "remove", "trash", "send", "submit", "publish",
+                "pay ", "payment", "purchase", "checkout", "transfer", "wire ",
+                "uninstall", "security", "permission",
             ];
 
             if elevated_keywords.iter().any(|&kw| text_lower.contains(kw)) {
@@ -105,7 +108,15 @@ pub fn classify_action_risk(intent: &ActionIntent) -> RiskLevel {
         return RiskLevel::High;
     }
 
-    let allowlist_refs: Vec<&str> = config.allowlist.iter().map(|s| s.as_str()).collect();
+    // When Computer Control is enabled, any normal (non-hard-blocked) app is allowed
+    // for low-risk input without requiring an allowlist entry. Delete/send/payment/
+    // credential/security intents still classify as High Risk and require confirmation.
+    let bundle = intent.target_app_bundle_id.trim().to_lowercase();
+    let mut allowlist_owned: Vec<String> = config.allowlist.clone();
+    if !bundle.is_empty() && !is_hard_blocked(&bundle) && !allowlist_owned.contains(&bundle) {
+        allowlist_owned.push(bundle);
+    }
+    let allowlist_refs: Vec<&str> = allowlist_owned.iter().map(|s| s.as_str()).collect();
     classify_action_risk_with_allowlist(intent, &allowlist_refs)
 }
 
