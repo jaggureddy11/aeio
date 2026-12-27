@@ -1165,7 +1165,15 @@ pub fn open_app(name: &str) -> Result<AutomationResult, String> {
 
         if !opened && clean_name.contains('.') {
             let url = format!("https://{}", clean_name);
-            let _ = open_target(&url);
+            if open_target(&url).is_ok() {
+                opened = true;
+            }
+        }
+        if !opened {
+            return Err(format!(
+                "Could not open application '{}': app is not installed or failed to launch.",
+                clean_name
+            ));
         }
     }
     #[cfg(target_os = "windows")]
@@ -2169,6 +2177,23 @@ mod tests {
     fn test_volume_clamping() {
         assert_eq!(set_system_volume(150).unwrap().success, true);
         assert_eq!(set_system_volume(0).unwrap().success, true);
+    }
+
+    #[test]
+    fn test_open_app_returns_err_when_app_not_installed() {
+        let _lock = crate::safety::SAFETY_TEST_LOCK.lock().unwrap();
+        let prev = crate::safety::get_config_snapshot();
+        crate::safety::kill_switch::reset_kill_switch();
+        crate::safety::set_master_toggle(true);
+
+        let res = open_app("AeioNonExistentApp_999999");
+        crate::safety::hydrate_computer_control_config(prev);
+
+        assert!(
+            res.is_err(),
+            "open_app must return Err when app is not installed, got {:?}",
+            res
+        );
     }
 
     #[test]
