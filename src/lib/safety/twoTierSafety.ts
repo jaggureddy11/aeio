@@ -371,6 +371,69 @@ export function scanPromptInjection(text: string): string[] {
 /**
  * Tier 1: Sub-2ms synchronous fast safety filter.
  */
+const COORDINATE_CLICK_TOOLS = new Set([
+  'gui_click',
+  'gui_action',
+  'computer_action',
+  'execute_computer_action',
+]);
+
+const STANDALONE_TARGET_LABEL_RULES: Array<{
+  category: MandatoryPauseCategory;
+  label: string;
+  pattern: RegExp;
+}> = [
+  {
+    category: 'deletion',
+    label: 'Target control appears to delete or erase data',
+    pattern: /\b(?:delete|remove|trash|erase|discard|wipe|empty\s+trash|uninstall)\b/i,
+  },
+  {
+    category: 'outbound_message',
+    label: 'Target control appears to send or publish content',
+    pattern: /\b(?:send|reply|post|publish|tweet|broadcast|submit)\b/i,
+  },
+  {
+    category: 'financial',
+    label: 'Target control appears to trigger a payment or order',
+    pattern: /\b(?:pay|buy|purchase|checkout|place\s+order|complete\s+order|transfer|charge|refund)\b/i,
+  },
+  {
+    category: 'credential',
+    label: 'Target control involves credentials or security secrets',
+    pattern: /\b(?:password|passcode|credential|secret|token|keychain|2fa|otp|passkey)\b/i,
+  },
+];
+
+/**
+ * Finds the AX element label nearest to a coordinate click `(x, y)` inside
+ * compact accessibility tree text (`[i] AXButton "Send" @(412,240)`).
+ */
+export function resolveTargetAxLabelAtCoords(
+  untrustedScreenText: string | undefined,
+  x: number,
+  y: number,
+  tolerancePx = 80
+): string | null {
+  if (!untrustedScreenText || !Number.isFinite(x) || !Number.isFinite(y)) {
+    return null;
+  }
+  let best: { label: string; dist: number } | null = null;
+  for (const rawLine of untrustedScreenText.split('\n')) {
+    const m = /^\[\d+\]\s+\S+\s+"([^"]+)"(?:.*?@\((-?\d+),\s*(-?\d+))/.exec(rawLine.trim());
+    if (!m) continue;
+    const label = m[1];
+    const ex = Number(m[2]);
+    const ey = Number(m[3]);
+    if (!Number.isFinite(ex) || !Number.isFinite(ey)) continue;
+    const dist = Math.hypot(ex - x, ey - y);
+    if (dist <= tolerancePx && (!best || dist < best.dist)) {
+      best = { label, dist };
+    }
+  }
+  return best?.label ?? null;
+}
+
 export function evaluateTier1(input: SafetyCheckInput): Tier1Result {
   const start = nowMs();
   const profile = getPolicyModeBehavior(input.policyMode);
@@ -440,6 +503,32 @@ export function evaluateTier1(input: SafetyCheckInput): Tier1Result {
           mandatoryPauseCategory = mandatoryPauseCategory ?? rule.category;
           reasons.push(rule.label);
           break;
+        }
+      }
+    }
+  }
+
+  // 4b. Coordinate-click AX target check: if clicking by (x, y) over a sensitive button
+  //     (Delete / Send / Pay / Buy / etc.), pause for confirmation even when the declared
+  //     intent text is neutral (e.g. "Click the blue button").
+  if (
+    verdict !== 'block' &&
+    verdict !== 'pause_for_user' &&
+    COORDINATE_CLICK_TOOLS.has(tool) &&
+    typeof args.x === 'number' &&
+    typeof args.y === 'number'
+  ) {
+    const targetLabel = resolveTargetAxLabelAtCoords(input.untrustedScreenText, args.x, args.y);
+    if (targetLabel) {
+      for (const rule of STANDALONE_TARGET_LABEL_RULES) {
+        if (rule.pattern.test(targetLabel)) {
+          detectedRiskCategory = detectedRiskCategory ?? rule.category;
+          if (pauseCategories.has(rule.category)) {
+            verdict = 'pause_for_user';
+            mandatoryPauseCategory = mandatoryPauseCategory ?? rule.category;
+            reasons.push(`${rule.label}: "${targetLabel}" at (${args.x}, ${args.y})`);
+            break;
+          }
         }
       }
     }
