@@ -6,6 +6,7 @@ import { SkydiveRunner } from '../lib/agent/realtimeLoop';
 import * as ipc from '../lib/ipc';
 import * as providers from '../lib/providers';
 import { globalLiveScreenStream } from '../lib/vision/liveScreenStream';
+import { globalDispatchTracker } from '../lib/safety/dispatchTracker';
 
 describe('M0.5 Batch B — Item 6: Pixel to logical point conversion per display', () => {
   beforeEach(() => {
@@ -166,5 +167,85 @@ describe('M0.5 Batch B — Item 9: Reject stale frames before dispatch', () => {
 
     expect(executeAction).not.toHaveBeenCalled();
     expect(snap.history[0]?.skippedReason).toMatch(/stale/i);
+  });
+});
+
+describe('M0.5 Batch B — Item 10: Real before/after verification (else uncertain)', () => {
+  it('marks disposition uncertain (never verified) when before/after frames are unchanged', async () => {
+    globalDispatchTracker.clear();
+    const runner = new SkydiveRunner();
+    let calls = 0;
+
+    await runner.run('Click inert button', {
+      executionMode: 'do',
+      speedMode: 'fastest',
+      captureFrame: async () => ({
+        timestamp: Date.now(),
+        width: 1280,
+        height: 720,
+        hash: 'same-hash-123',
+        base64: 'identical-frame',
+      }),
+      decideNextStep: async () => {
+        calls++;
+        if (calls === 1) {
+          return {
+            thought: 'Click inert spot',
+            tool: 'gui_click',
+            args: { x: 200, y: 200 },
+            targetX: 200,
+            targetY: 200,
+            riskLevel: 'Low',
+          };
+        }
+        return { thought: 'Done', tool: 'finish', args: {}, done: true, summary: 'ok' };
+      },
+      executeAction: async () => ({ ok: true }),
+    });
+
+    const recent = globalDispatchTracker.getRecent(5);
+    const clickRec = recent.find((r) => r.tool === 'gui_click');
+    expect(clickRec).toBeDefined();
+    expect(clickRec?.disposition).toBe('uncertain');
+    expect(clickRec?.verification).not.toBe('verified');
+  });
+
+  it('marks verified when after-frame hash changes from before-frame hash', async () => {
+    globalDispatchTracker.clear();
+    const runner = new SkydiveRunner();
+    let frameNum = 0;
+    let calls = 0;
+
+    await runner.run('Click active button', {
+      executionMode: 'do',
+      speedMode: 'fastest',
+      captureFrame: async () => ({
+        timestamp: Date.now(),
+        width: 1280,
+        height: 720,
+        hash: `hash-${++frameNum}`,
+        base64: `frame-${frameNum}`,
+      }),
+      decideNextStep: async () => {
+        calls++;
+        if (calls === 1) {
+          return {
+            thought: 'Click button',
+            tool: 'gui_click',
+            args: { x: 200, y: 200 },
+            targetX: 200,
+            targetY: 200,
+            riskLevel: 'Low',
+          };
+        }
+        return { thought: 'Done', tool: 'finish', args: {}, done: true, summary: 'ok' };
+      },
+      executeAction: async () => ({ ok: true }),
+    });
+
+    const recent = globalDispatchTracker.getRecent(5);
+    const clickRec = recent.find((r) => r.tool === 'gui_click');
+    expect(clickRec?.disposition).toBe('dispatched');
+    expect(clickRec?.verification).toBe('verified');
   });
 });

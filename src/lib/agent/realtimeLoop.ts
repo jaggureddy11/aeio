@@ -1000,6 +1000,20 @@ export class SkydiveRunner {
           this.executedActionCount += 1;
           record.result = actionResult;
 
+          // Overlapping observation + action: start capturing frame N+1 while step N settles!
+          let afterFrame: SkydiveFrame | null = null;
+          if (!signal.aborted) {
+            nextFramePromise = this.safeCaptureFrame(frameCaptureFn, signal);
+          }
+
+          await sleep(settleMs, signal);
+
+          if (nextFramePromise) {
+            afterFrame = await nextFramePromise;
+            // Reuse the resolved after-frame directly for step N+1 (zero redundant capture)
+            nextFramePromise = Promise.resolve(afterFrame);
+          }
+
           if (
             actionResult &&
             typeof actionResult === 'object' &&
@@ -1012,9 +1026,29 @@ export class SkydiveRunner {
                 : 'Action reported success: false';
             globalDispatchTracker.markDisposition(dispatchId, 'partial', failNote);
             globalDispatchTracker.markVerification(dispatchId, 'failed', failNote);
+          } else if (isOsInputTool(normalizedTool)) {
+            const beforeSig = frame?.hash ?? frame?.base64 ?? frame?.summary;
+            const afterSig = afterFrame?.hash ?? afterFrame?.base64 ?? afterFrame?.summary;
+            if (beforeSig && afterSig && beforeSig !== afterSig) {
+              globalDispatchTracker.markDisposition(dispatchId, 'dispatched');
+              globalDispatchTracker.markVerification(dispatchId, 'verified', 'Before/after frame changed');
+            } else {
+              globalDispatchTracker.markDisposition(
+                dispatchId,
+                'uncertain',
+                !beforeSig || !afterSig
+                  ? 'Missing before or after frame for verification'
+                  : 'No observable change between before and after frame'
+              );
+              globalDispatchTracker.markVerification(
+                dispatchId,
+                'pending',
+                'Cannot verify effect without observable change'
+              );
+            }
           } else {
             globalDispatchTracker.markDisposition(dispatchId, 'dispatched');
-            globalDispatchTracker.markVerification(dispatchId, 'verified');
+            globalDispatchTracker.markVerification(dispatchId, 'skipped', 'Non-OS tool');
           }
 
           if (typeof coords.x === 'number' && typeof coords.y === 'number') {
@@ -1027,13 +1061,6 @@ export class SkydiveRunner {
             });
             this.activeAnnotations.showClickRipple(coords.x, coords.y, 700);
           }
-
-          // Overlapping observation + action: start capturing frame N+1 while step N settles!
-          if (!signal.aborted) {
-            nextFramePromise = this.safeCaptureFrame(frameCaptureFn, signal);
-          }
-
-          await sleep(settleMs, signal);
 
           if (typeof coords.x === 'number' && typeof coords.y === 'number') {
             this.activeAnnotations.setVirtualCursor({
