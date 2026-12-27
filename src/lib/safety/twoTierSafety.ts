@@ -628,12 +628,63 @@ export function evaluateTier1(input: SafetyCheckInput): Tier1Result {
         mandatoryPauseCategory = mandatoryPauseCategory ?? 'deletion';
         reasons.push(`Delete shortcut (${keys.join('+')}) in ${input.appBundleId || 'risky context'}`);
       }
-    } else if (risky && hasMod && hasEnter) {
+    } else if (risky && hasEnter) {
       detectedRiskCategory = detectedRiskCategory ?? 'outbound_message';
       if (pauseCategories.has('outbound_message')) {
         verdict = 'pause_for_user';
         mandatoryPauseCategory = mandatoryPauseCategory ?? 'outbound_message';
         reasons.push(`Send/confirm shortcut (${keys.join('+')}) in ${input.appBundleId || 'risky context'}`);
+      }
+    }
+  }
+
+  // 4e. Newlines in typed text can submit messages or confirm forms in risky contexts
+  if (
+    verdict !== 'block' &&
+    verdict !== 'pause_for_user' &&
+    (tool === 'gui_type' || tool === 'inject_text' || tool === 'browser_fill') &&
+    isRiskyAppContext(input.appBundleId, input.untrustedScreenText)
+  ) {
+    const typedText = typeof args.text === 'string' ? args.text : typeof args.value === 'string' ? args.value : '';
+    if (typedText.includes('\n') || typedText.includes('\r')) {
+      detectedRiskCategory = detectedRiskCategory ?? 'outbound_message';
+      if (pauseCategories.has('outbound_message')) {
+        verdict = 'pause_for_user';
+        mandatoryPauseCategory = mandatoryPauseCategory ?? 'outbound_message';
+        reasons.push(`Typed text contains newline in ${input.appBundleId || 'risky context'} (could submit/send)`);
+      }
+    }
+  }
+
+  // 4f. Browser, skill, and MCP tools pass through standalone sensitive-action rules
+  if (
+    verdict !== 'block' &&
+    verdict !== 'pause_for_user' &&
+    (tool === 'browser_click' ||
+      tool === 'browser_fill' ||
+      tool === 'puppeteer_action' ||
+      tool === 'run_skill' ||
+      tool.startsWith('mcp_'))
+  ) {
+    const toolTargetText = [
+      typeof args.target === 'string' ? args.target : '',
+      typeof args.selector === 'string' ? args.selector : '',
+      typeof args.phrase === 'string' ? args.phrase : '',
+      typeof args.action === 'string' ? args.action : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (toolTargetText) {
+      for (const rule of STANDALONE_TARGET_LABEL_RULES) {
+        if (rule.pattern.test(toolTargetText)) {
+          detectedRiskCategory = detectedRiskCategory ?? rule.category;
+          if (pauseCategories.has(rule.category)) {
+            verdict = 'pause_for_user';
+            mandatoryPauseCategory = mandatoryPauseCategory ?? rule.category;
+            reasons.push(`${rule.label} (${tool}: "${toolTargetText}")`);
+            break;
+          }
+        }
       }
     }
   }
