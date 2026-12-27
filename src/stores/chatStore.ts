@@ -334,18 +334,27 @@ function saveStoredSessions(sessions: ChatSession[], activeId?: string | null) {
   }
 }
 
+function safeJsonParse<T>(raw: string | null | undefined): T | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseSqliteMessages(saved: any[]): ChatMessage[] {
   return saved.map((s) => {
     let parsedProvider: ProviderBadgeInfo | undefined = undefined;
     let parsedReasoning: string | undefined = undefined;
     if (s.provider_info_json) {
-      try {
-        const meta = JSON.parse(s.provider_info_json);
+      const meta = safeJsonParse<any>(s.provider_info_json);
+      if (meta) {
         parsedReasoning = meta.reasoning;
         if (meta.providerId) {
           parsedProvider = meta;
         }
-      } catch {}
+      }
     }
 
     return {
@@ -354,15 +363,9 @@ function parseSqliteMessages(saved: any[]): ChatMessage[] {
       content: s.content,
       timestamp: s.timestamp,
       reasoning: parsedReasoning,
-      recalledMemories: s.recalled_memories_json
-        ? JSON.parse(s.recalled_memories_json)
-        : undefined,
-      proposedMemories: s.proposed_memories_json
-        ? JSON.parse(s.proposed_memories_json)
-        : undefined,
-      toolExecutions: s.tool_executions_json
-        ? JSON.parse(s.tool_executions_json)
-        : undefined,
+      recalledMemories: safeJsonParse(s.recalled_memories_json),
+      proposedMemories: safeJsonParse(s.proposed_memories_json),
+      toolExecutions: safeJsonParse(s.tool_executions_json),
       providerInfo: parsedProvider,
       workspaceId: s.workspace_id || undefined,
     };

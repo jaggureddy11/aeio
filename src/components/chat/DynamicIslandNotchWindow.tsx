@@ -291,7 +291,14 @@ export const DynamicIslandNotchWindow: React.FC = () => {
     const unsubTranscript = globalVoiceEngine.onTranscript(async (text, isFinal) => {
       setTranscript(text);
 
-      if (isFinal && text.trim().length > 0) {
+      if (isFinal) {
+        const cleanedTranscript = text.trim();
+        // Ignore empty or single-character noise fragments instead of acting on a guess.
+        if (cleanedTranscript.length < 2) {
+          setFeedback('Could not hear clearly. Please repeat.');
+          setVoiceState('idle');
+          return;
+        }
         setVoiceState('processing');
         playSystemEarcon('processing').catch(() => {});
 
