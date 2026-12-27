@@ -130,12 +130,22 @@ export const DynamicIslandNotchWindow: React.FC = () => {
     try {
       const res = await inspectActiveScreen();
       setFeedback(res.summary);
+      useChatStore.getState().addMessage({
+        role: 'assistant',
+        content: res.analysis,
+        activeWindowContext: res.activeWindow || undefined,
+      });
       playSystemEarcon('success').catch(() => {});
       setTimeout(() => {
         setFeedback(null);
       }, 5000);
-    } catch {
-      setFeedback('Screen inspection failed');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setFeedback(`Screen inspection failed: ${msg}`);
+      useChatStore.getState().addMessage({
+        role: 'assistant',
+        content: `Screen inspection failed: ${msg}`,
+      });
       playSystemEarcon('error').catch(() => {});
     }
   };
@@ -288,14 +298,28 @@ export const DynamicIslandNotchWindow: React.FC = () => {
           // 1. Fast-path deterministic directive check
           const fastResult = await matchAndExecuteFastAction(text);
           if (fastResult?.handledDeterministically) {
+            const isErr = fastResult.actionType.endsWith('_error');
             setFeedback(fastResult.feedbackText);
-            setVoiceState('speaking');
-            playSystemEarcon('success').catch(() => {});
+            useChatStore.getState().addMessage({
+              role: 'user',
+              content: text,
+            });
+            useChatStore.getState().addMessage({
+              role: 'assistant',
+              content: fastResult.feedbackText,
+            });
+            setVoiceState(isErr ? 'idle' : 'speaking');
+            playSystemEarcon(isErr ? 'error' : 'success').catch(() => {});
+            if (isErr) {
+              speakJARVISFeedback(fastResult.feedbackText, () => {
+                setVoiceState('idle');
+              });
+            }
             setTimeout(() => {
               setFeedback(null);
               setVoiceState('idle');
               setTranscript('');
-            }, 3500);
+            }, 5000);
             return;
           }
 
@@ -304,9 +328,15 @@ export const DynamicIslandNotchWindow: React.FC = () => {
 
           await sendMessage(text, { autoApproveSafeTools: true });
 
-          const msgs = useChatStore.getState().messages;
-          const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
-          const report = lastAssistant?.content || 'Task completed successfully, sir.';
+          const chatState = useChatStore.getState();
+          if (chatState.error) {
+            setFeedback(chatState.error);
+            setVoiceState('idle');
+            playSystemEarcon('error').catch(() => {});
+            return;
+          }
+          const lastAssistant = [...chatState.messages].reverse().find((m) => m.role === 'assistant');
+          const report = lastAssistant?.content || 'No response received from the active model.';
 
           setFeedback(report);
           setVoiceState('speaking');
@@ -320,8 +350,13 @@ export const DynamicIslandNotchWindow: React.FC = () => {
             setVoiceState('idle');
             setTranscript('');
           }, 4000);
-        } catch (err) {
-          setFeedback('Failed to execute');
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setFeedback(`Failed: ${msg}`);
+          useChatStore.getState().addMessage({
+            role: 'assistant',
+            content: `Failed: ${msg}`,
+          });
           setVoiceState('idle');
           playSystemEarcon('error').catch(() => {});
         }

@@ -336,6 +336,16 @@ export async function matchAndExecuteFastAction(transcript: string): Promise<Voi
   if (uiCmd) {
     try {
       const details = await executeMatchedUiCommand(uiCmd);
+      if (details && details.success === false) {
+        earcons.playErrorTone();
+        return {
+          handledDeterministically: true,
+          actionType: `ui_${uiCmd.kind}_error`,
+          feedbackText: details.message || `Action failed: ${uiCmd.kind}`,
+          rawTranscript: transcript,
+          details,
+        };
+      }
       earcons.playSuccessTone();
       return {
         handledDeterministically: true,
@@ -344,8 +354,16 @@ export async function matchAndExecuteFastAction(transcript: string): Promise<Voi
         rawTranscript: transcript,
         details,
       };
-    } catch {
-      // Fall through if UI command execution failed
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      earcons.playErrorTone();
+      return {
+        handledDeterministically: true,
+        actionType: `ui_${uiCmd.kind}_error`,
+        feedbackText: msg,
+        rawTranscript: transcript,
+        details: { success: false, error: msg, appName: uiCmd.appName },
+      };
     }
   }
 
@@ -576,8 +594,16 @@ export async function matchAndExecuteFastAction(transcript: string): Promise<Voi
         rawTranscript: transcript,
         details: { path: shotPath },
       };
-    } catch {
-      // Fall through
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      earcons.playErrorTone();
+      return {
+        handledDeterministically: true,
+        actionType: 'take_screenshot_error',
+        feedbackText: `Screenshot failed: ${msg}`,
+        rawTranscript: transcript,
+        details: { success: false, error: msg },
+      };
     }
   }
 
@@ -614,8 +640,16 @@ export async function matchAndExecuteFastAction(transcript: string): Promise<Voi
           rawTranscript: transcript,
           details,
         };
-      } catch {
-        // Fall through
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        earcons.playErrorTone();
+        return {
+          handledDeterministically: true,
+          actionType: 'focus_app_error',
+          feedbackText: `Could not switch to ${target}: ${msg}`,
+          rawTranscript: transcript,
+          details: { success: false, error: msg, appName: target },
+        };
       }
     }
   }
@@ -636,8 +670,16 @@ export async function matchAndExecuteFastAction(transcript: string): Promise<Voi
         rawTranscript: transcript,
         details: inspectRes,
       };
-    } catch {
-      // Fall through to agent
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      earcons.playErrorTone();
+      return {
+        handledDeterministically: true,
+        actionType: 'inspect_screen_error',
+        feedbackText: `Screen inspection failed: ${msg}`,
+        rawTranscript: transcript,
+        details: { success: false, error: msg },
+      };
     }
   }
 

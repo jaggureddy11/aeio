@@ -2739,8 +2739,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       playSystemEarcon('success').catch(() => {});
     } catch (err: unknown) {
       const errStr = err instanceof Error ? err.message : String(err);
+      const formatted = `Visual screen inspection failed: ${errStr}`;
       playSystemEarcon('error').catch(() => {});
-      set({ error: `Visual screen inspection failed: ${errStr}` });
+      get().addMessage({
+        role: 'assistant',
+        content: formatted,
+      });
+      set({ error: formatted });
     } finally {
       set({ isLoading: false });
     }
