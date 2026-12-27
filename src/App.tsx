@@ -154,6 +154,7 @@ export const App: React.FC = () => {
     let unlistenSettings: (() => void) | undefined;
     let unlistenVoice: (() => void) | undefined;
     let unlistenInspect: (() => void) | undefined;
+    let unlistenSharedMsg: (() => void) | undefined;
 
     import('@tauri-apps/api/event')
       .then(({ listen }) => {
@@ -175,6 +176,21 @@ export const App: React.FC = () => {
         }).then((unsub) => {
           unlistenInspect = unsub;
         });
+
+        listen<{ role: 'user' | 'assistant'; content: string; activeWindowContext?: any }>(
+          'aeio-shared-message',
+          (event) => {
+            if (event.payload && event.payload.content) {
+              useChatStore.getState().addMessage({
+                role: event.payload.role,
+                content: event.payload.content,
+                activeWindowContext: event.payload.activeWindowContext,
+              });
+            }
+          }
+        ).then((unsub) => {
+          unlistenSharedMsg = unsub;
+        });
       })
       .catch(() => {});
 
@@ -182,6 +198,7 @@ export const App: React.FC = () => {
       if (unlistenSettings) unlistenSettings();
       if (unlistenVoice) unlistenVoice();
       if (unlistenInspect) unlistenInspect();
+      if (unlistenSharedMsg) unlistenSharedMsg();
     };
   }, [setActiveTab, toggleVoiceHUD]);
 

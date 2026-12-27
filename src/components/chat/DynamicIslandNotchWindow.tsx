@@ -123,6 +123,14 @@ export const DynamicIslandNotchWindow: React.FC = () => {
     }
   };
 
+  // Helper: sync every notch/voice message and error into BOTH the local store and the main window
+  const emitSharedMessage = (role: 'user' | 'assistant', content: string, activeWindowContext?: any) => {
+    useChatStore.getState().addMessage({ role, content, activeWindowContext });
+    import('@tauri-apps/api/event')
+      .then(({ emit }) => emit('aeio-shared-message', { role, content, activeWindowContext }))
+      .catch(() => {});
+  };
+
   // Run Visual Screen Inspection ("What am I looking at?")
   const handleInspectScreen = async () => {
     setFeedback('Inspecting screen...');
@@ -130,11 +138,7 @@ export const DynamicIslandNotchWindow: React.FC = () => {
     try {
       const res = await inspectActiveScreen();
       setFeedback(res.summary);
-      useChatStore.getState().addMessage({
-        role: 'assistant',
-        content: res.analysis,
-        activeWindowContext: res.activeWindow || undefined,
-      });
+      emitSharedMessage('assistant', res.analysis, res.activeWindow || undefined);
       playSystemEarcon('success').catch(() => {});
       setTimeout(() => {
         setFeedback(null);
@@ -142,10 +146,7 @@ export const DynamicIslandNotchWindow: React.FC = () => {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setFeedback(`Screen inspection failed: ${msg}`);
-      useChatStore.getState().addMessage({
-        role: 'assistant',
-        content: `Screen inspection failed: ${msg}`,
-      });
+      emitSharedMessage('assistant', `Screen inspection failed: ${msg}`);
       playSystemEarcon('error').catch(() => {});
     }
   };
@@ -300,14 +301,8 @@ export const DynamicIslandNotchWindow: React.FC = () => {
           if (fastResult?.handledDeterministically) {
             const isErr = fastResult.actionType.endsWith('_error');
             setFeedback(fastResult.feedbackText);
-            useChatStore.getState().addMessage({
-              role: 'user',
-              content: text,
-            });
-            useChatStore.getState().addMessage({
-              role: 'assistant',
-              content: fastResult.feedbackText,
-            });
+            emitSharedMessage('user', text);
+            emitSharedMessage('assistant', fastResult.feedbackText);
             setVoiceState(isErr ? 'idle' : 'speaking');
             playSystemEarcon(isErr ? 'error' : 'success').catch(() => {});
             if (isErr) {
@@ -353,10 +348,7 @@ export const DynamicIslandNotchWindow: React.FC = () => {
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           setFeedback(`Failed: ${msg}`);
-          useChatStore.getState().addMessage({
-            role: 'assistant',
-            content: `Failed: ${msg}`,
-          });
+          emitSharedMessage('assistant', `Failed: ${msg}`);
           setVoiceState('idle');
           playSystemEarcon('error').catch(() => {});
         }
