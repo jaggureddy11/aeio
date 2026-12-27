@@ -355,41 +355,41 @@ export async function orchestrateChat(
   if (settings.neverSendMemoriesToCloud) {
     candidates.push(...localCandidates);
   } else if (settings.activeProvider === 'bedrock') {
-    // Explicit Bedrock selection
+    // Explicit Bedrock selection ONLY — no silent fallback to other cloud providers
     candidates.push({
       provider: bedrockProvider,
       apiKey: keys.bedrockKey,
       model: settings.bedrockModel || 'amazon.nova-lite-v1:0',
       isLocal: false,
     });
-    candidates.push(...cloudFallbackList.filter((c) => c.provider.id !== 'bedrock'));
   } else if (settings.activeProvider === 'claude') {
     if (!keys.claudeKey) {
       throw new Error('Anthropic Claude API key is missing. Please add your Claude API key in Settings or select a different provider.');
     }
+    // Explicit Claude selection ONLY — no silent fallback to Bedrock or other cloud providers
     candidates.push({ provider: claudeProvider, apiKey: keys.claudeKey, model: 'claude-3-5-sonnet-20241022', isLocal: false });
-    candidates.push(...cloudFallbackList.filter((c) => c.provider.id !== 'claude'));
   } else if (settings.activeProvider === 'gemini') {
     if (!keys.geminiKey) {
       throw new Error('Google Gemini API key is missing. Please add your Gemini API key in Settings or select a different provider.');
     }
+    // Explicit Gemini selection ONLY — no silent fallback to Bedrock or other cloud providers
     candidates.push({ provider: geminiProvider, apiKey: keys.geminiKey, model: DEFAULT_GEMINI_MODEL, isLocal: false });
-    candidates.push(...cloudFallbackList.filter((c) => c.provider.id !== 'gemini'));
   } else if (settings.activeProvider === 'openai') {
     if (!keys.openAIKey) {
       throw new Error('OpenAI API key is missing. Please add your OpenAI API key in Settings or select a different provider.');
     }
+    // Explicit OpenAI selection ONLY — no silent fallback to Bedrock or other cloud providers
     candidates.push({ provider: openAIProvider, apiKey: keys.openAIKey, model: 'gpt-4o', isLocal: false });
-    candidates.push(...cloudFallbackList.filter((c) => c.provider.id !== 'openai'));
   } else if (settings.activeProvider === 'aeio-free') {
-    // Explicit Aeio Free hosted selection
-    candidates.push(freeCloudCandidate, ...cloudCandidates);
+    // Explicit Aeio Free hosted selection ONLY
+    candidates.push(freeCloudCandidate);
   } else if (settings.activeProvider === 'ollama' || settings.activeProvider === 'qwen-coder') {
     // When explicitly selected, use local providers
     candidates.push(...localCandidates);
   } else {
-    // Production Cloud Priority (auto): Cloud only, no slow local CPU fallbacks
-    candidates.push(...cloudFallbackList);
+    // Auto mode: never silently fall back to unrelated cloud providers when screenshots are attached.
+    const hasImages = messages.some((m) => Array.isArray(m.images) && m.images.length > 0);
+    candidates.push(...(hasImages ? cloudFallbackList.slice(0, 1) : cloudFallbackList));
   }
 
   let lastError: Error | null = null;
