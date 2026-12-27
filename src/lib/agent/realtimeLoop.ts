@@ -170,6 +170,8 @@ export interface SkydiveRunOptions {
   speedMode?: SpeedMode;
   maxSteps?: number;
   settleMs?: number;
+  /** Maximum age in ms for an observed frame before OS action dispatch is refused (default: 3000). */
+  maxFrameAgeMs?: number;
   allowanceConfig?: Partial<AllowanceConfig>;
   decideNextStep?: (ctx: SkydiveStepContext) => Promise<SkydiveDecision>;
   captureFrame?: (signal: AbortSignal) => Promise<SkydiveFrame | null>;
@@ -945,6 +947,25 @@ export class SkydiveRunner {
           globalDispatchTracker.markDisposition(dispatchId, 'not_dispatched', 'paused_or_halted');
           globalDispatchTracker.markVerification(dispatchId, 'skipped');
           return this.getSnapshot();
+        }
+
+        // Stale-frame guard: refuse to dispatch OS input from an expired observation
+        const maxFrameAgeMs = opts.maxFrameAgeMs ?? 3000;
+        if (
+          isOsInputTool(normalizedTool) &&
+          frame &&
+          typeof frame.timestamp === 'number' &&
+          Date.now() - frame.timestamp > maxFrameAgeMs
+        ) {
+          const ageMs = Date.now() - frame.timestamp;
+          const staleReason = `stale_frame: observed frame is ${ageMs}ms old (limit ${maxFrameAgeMs}ms)`;
+          record.skippedReason = staleReason;
+          globalDispatchTracker.markDisposition(dispatchId, 'not_dispatched', staleReason);
+          globalDispatchTracker.markVerification(dispatchId, 'skipped', staleReason);
+          this.history.push(record);
+          this.emit({ type: 'step_complete', record });
+          this.notify();
+          continue;
         }
 
         // Update virtual cursor to moving/clicking before executing

@@ -879,8 +879,8 @@ mod macos {
                                 ctx.best_fallback = Some((dist, r));
                             }
                         }
-                    } else if same_role && same_title && dist <= 6.0 {
-                        let score = dist + if same_desc { 0.0 } else { 10.0 };
+                    } else if same_role && same_title && same_desc && dist <= 6.0 {
+                        let score = dist;
                         let should_replace = ctx
                             .best_fallback
                             .as_ref()

@@ -131,3 +131,40 @@ describe('M0.5 Batch B — Item 8: Start screen stream in SkydiveRunner and send
     expect(sentMessages[0].images?.length).toBeGreaterThan(0);
   });
 });
+
+describe('M0.5 Batch B — Item 9: Reject stale frames before dispatch', () => {
+  it('refuses to dispatch an OS action when the observed frame is stale', async () => {
+    const executeAction = vi.fn().mockResolvedValue({ ok: true });
+    const runner = new SkydiveRunner();
+    let calls = 0;
+
+    const snap = await runner.run('Click stale button', {
+      executionMode: 'do',
+      speedMode: 'fastest',
+      captureFrame: async () => ({
+        timestamp: Date.now() - 10_000, // 10s stale!
+        width: 1280,
+        height: 720,
+        base64: 'stale-frame',
+      }),
+      decideNextStep: async () => {
+        calls++;
+        if (calls === 1) {
+          return {
+            thought: 'Click old target',
+            tool: 'gui_click',
+            args: { x: 200, y: 200 },
+            targetX: 200,
+            targetY: 200,
+            riskLevel: 'Low',
+          };
+        }
+        return { thought: 'Done', tool: 'finish', args: {}, done: true, summary: 'stopped' };
+      },
+      executeAction,
+    });
+
+    expect(executeAction).not.toHaveBeenCalled();
+    expect(snap.history[0]?.skippedReason).toMatch(/stale/i);
+  });
+});
