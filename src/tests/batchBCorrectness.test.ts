@@ -7,6 +7,14 @@ import * as ipc from '../lib/ipc';
 import * as providers from '../lib/providers';
 import { globalLiveScreenStream } from '../lib/vision/liveScreenStream';
 import { globalDispatchTracker } from '../lib/safety/dispatchTracker';
+import {
+  DEFAULT_OPENAI_REALTIME_MODEL,
+  DEFAULT_GEMINI_LIVE_MODEL,
+  OpenAIRealtimeClient,
+  GeminiLiveClient,
+  SOCKET_OPEN,
+  RealtimeSocketLike,
+} from '../lib/providers/realtime';
 
 describe('M0.5 Batch B — Item 6: Pixel to logical point conversion per display', () => {
   beforeEach(() => {
@@ -247,5 +255,88 @@ describe('M0.5 Batch B — Item 10: Real before/after verification (else uncerta
     const clickRec = recent.find((r) => r.tool === 'gui_click');
     expect(clickRec?.disposition).toBe('dispatched');
     expect(clickRec?.verification).toBe('verified');
+  });
+});
+
+describe('M0.5 Batch B — Item 12: Updated OpenAI & Gemini realtime adapters + reconnect', () => {
+  class FakeSocket implements RealtimeSocketLike {
+    readyState = 0;
+    sent: string[] = [];
+    onopen: ((ev?: unknown) => void) | null = null;
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
+    onerror: ((ev?: unknown) => void) | null = null;
+    onclose: ((ev?: { code?: number; reason?: string }) => void) | null = null;
+    open() {
+      this.readyState = SOCKET_OPEN;
+      this.onopen?.();
+    }
+    emit(msg: unknown) {
+      this.onmessage?.({ data: JSON.stringify(msg) });
+    }
+    send(data: string) {
+      this.sent.push(data);
+    }
+    close(code?: number, reason?: string) {
+      this.readyState = 3;
+      this.onclose?.({ code, reason });
+    }
+  }
+
+  it('uses GA OpenAI model, drops beta subprotocol, and handles GA output_audio events', async () => {
+    expect(DEFAULT_OPENAI_REALTIME_MODEL).not.toBe('gpt-4o-realtime-preview');
+    expect(DEFAULT_OPENAI_REALTIME_MODEL).toBe('gpt-realtime-2.1');
+
+    let protocolsUsed: string[] | undefined;
+    const sock = new FakeSocket();
+    const client = new OpenAIRealtimeClient({
+      apiKey: 'sk-test',
+      transport: {
+        createSocket: (_url, protocols) => {
+          protocolsUsed = Array.isArray(protocols) ? protocols : protocols ? [protocols] : [];
+          return sock;
+        },
+      },
+    });
+    const events: string[] = [];
+    client.subscribe((e) => events.push(e.type));
+
+    const p = client.connect();
+    sock.open();
+    await p;
+
+    expect(protocolsUsed).not.toContain('openai-beta.realtime-v1');
+    sock.emit({ type: 'response.output_audio.delta', delta: 'AAAA' });
+    sock.emit({ type: 'response.output_audio_transcript.delta', delta: 'hi' });
+    expect(events).toContain('audio_delta');
+    expect(events).toContain('transcript_delta');
+    client.close();
+  });
+
+  it('uses GA Gemini Live model, explicit realtimeInput.audio/video, and AUDIO-only default', async () => {
+    expect(DEFAULT_GEMINI_LIVE_MODEL).not.toBe('models/gemini-2.0-flash-exp');
+    expect(DEFAULT_GEMINI_LIVE_MODEL).toBe('models/gemini-live-1');
+
+    const sock = new FakeSocket();
+    const client = new GeminiLiveClient({
+      apiKey: 'AIza-test',
+      transport: { createSocket: () => sock },
+    });
+    const p = client.connect();
+    sock.open();
+    await p;
+
+    const setup = JSON.parse(sock.sent[0]);
+    expect(setup.setup.generationConfig.responseModalities).toEqual(['AUDIO']);
+
+    client.sendAudioChunk('AAAA', 16000);
+    const audioPayload = JSON.parse(sock.sent[1]);
+    expect(audioPayload.realtimeInput.audio).toBeDefined();
+    expect(audioPayload.realtimeInput.mediaChunks).toBeUndefined();
+
+    client.sendImageFrame('BBBB', 'image/jpeg');
+    const videoPayload = JSON.parse(sock.sent[2]);
+    expect(videoPayload.realtimeInput.video).toBeDefined();
+    expect(videoPayload.realtimeInput.mediaChunks).toBeUndefined();
+    client.close();
   });
 });

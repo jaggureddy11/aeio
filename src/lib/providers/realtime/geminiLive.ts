@@ -17,9 +17,12 @@ import {
   stripDataUrlPrefix,
 } from './types';
 
-export const DEFAULT_GEMINI_LIVE_MODEL = 'models/gemini-2.0-flash-exp';
+export const DEFAULT_GEMINI_LIVE_MODEL = 'models/gemini-live-1';
 const GEMINI_LIVE_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+/** Gemini Live API max default session duration (10 min), refreshed 30s early. */
+export const GEMINI_MAX_SESSION_MS = 10 * 60 * 1000;
+const SESSION_REFRESH_MARGIN_MS = 30 * 1000;
 
 function normalizeGeminiModel(model?: string): string {
   const trimmed = model?.trim();
@@ -38,6 +41,8 @@ export class GeminiLiveClient implements RealtimeClient {
   private connected = false;
   private assistantTurnBuffer = '';
   private pendingCallNames: Map<string, string> = new Map();
+  private expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private manualClose = false;
 
   constructor(config: RealtimeSessionConfig = {}) {
     this.config = config;
@@ -92,6 +97,8 @@ export class GeminiLiveClient implements RealtimeClient {
 
       ws.onopen = () => {
         this.connected = true;
+        this.manualClose = false;
+        this.scheduleSessionRefresh();
         this.sendSetup();
         this.emit({
           type: 'connected',
@@ -138,12 +145,10 @@ export class GeminiLiveClient implements RealtimeClient {
     if (!pcm16Base64) return;
     this.sendPayload({
       realtimeInput: {
-        mediaChunks: [
-          {
-            mimeType: `audio/pcm;rate=${sampleRate}`,
-            data: pcm16Base64,
-          },
-        ],
+        audio: {
+          mimeType: `audio/pcm;rate=${sampleRate}`,
+          data: pcm16Base64,
+        },
       },
     });
   }
@@ -154,12 +159,10 @@ export class GeminiLiveClient implements RealtimeClient {
 
     this.sendPayload({
       realtimeInput: {
-        mediaChunks: [
-          {
-            mimeType,
-            data: clean,
-          },
-        ],
+        video: {
+          mimeType,
+          data: clean,
+        },
       },
     });
   }
@@ -231,7 +234,42 @@ export class GeminiLiveClient implements RealtimeClient {
     this.emit({ type: 'interrupted', reason: 'client_interrupt' });
   }
 
+  public async reconnect(): Promise<void> {
+    this.clearExpiryTimer();
+    const ws = this.socket;
+    this.connected = false;
+    this.socket = null;
+    if (ws) {
+      try {
+        ws.close(1000, 'Proactive session refresh');
+      } catch {
+        // Ignore close errors
+      }
+    }
+    if (!this.manualClose) {
+      await this.connect();
+    }
+  }
+
+  private scheduleSessionRefresh(): void {
+    this.clearExpiryTimer();
+    this.expiryTimer = setTimeout(() => {
+      if (!this.manualClose) {
+        void this.reconnect().catch(() => {});
+      }
+    }, Math.max(1000, GEMINI_MAX_SESSION_MS - SESSION_REFRESH_MARGIN_MS));
+  }
+
+  private clearExpiryTimer(): void {
+    if (this.expiryTimer) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = null;
+    }
+  }
+
   public close(): void {
+    this.manualClose = true;
+    this.clearExpiryTimer();
     const ws = this.socket;
     this.connected = false;
     this.socket = null;
@@ -249,7 +287,7 @@ export class GeminiLiveClient implements RealtimeClient {
   private sendSetup(): void {
     const responseModalities = this.config.modalities?.length
       ? this.config.modalities.map((m) => m.toUpperCase())
-      : ['AUDIO', 'TEXT'];
+      : ['AUDIO'];
 
     const generationConfig: Record<string, unknown> = {
       responseModalities,

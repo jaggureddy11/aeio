@@ -15,8 +15,11 @@ import {
   stripDataUrlPrefix,
 } from './types';
 
-export const DEFAULT_OPENAI_REALTIME_MODEL = 'gpt-4o-realtime-preview';
+export const DEFAULT_OPENAI_REALTIME_MODEL = 'gpt-realtime-2.1';
 const OPENAI_REALTIME_ENDPOINT = 'wss://api.openai.com/v1/realtime';
+/** OpenAI Realtime API max single continuous session duration (15 min), refreshed 30s early. */
+export const OPENAI_MAX_SESSION_MS = 15 * 60 * 1000;
+const SESSION_REFRESH_MARGIN_MS = 30 * 1000;
 
 function safeParseJsonObject(raw: string): Record<string, unknown> {
   if (!raw || !raw.trim()) return {};
@@ -41,6 +44,8 @@ export class OpenAIRealtimeClient implements RealtimeClient {
   private listeners: Set<RealtimeEventListener> = new Set();
   private connected = false;
   private sessionId: string | undefined;
+  private expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private manualClose = false;
 
   constructor(config: RealtimeSessionConfig = {}) {
     this.config = config;
@@ -79,8 +84,8 @@ export class OpenAIRealtimeClient implements RealtimeClient {
     const protocols = [
       'realtime',
       `openai-insecure-api-key.${apiKey}`,
-      'openai-beta.realtime-v1',
     ];
+    this.manualClose = false;
 
     return new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -100,6 +105,7 @@ export class OpenAIRealtimeClient implements RealtimeClient {
 
       ws.onopen = () => {
         this.connected = true;
+        this.scheduleSessionRefresh();
         this.sendSessionUpdate();
         this.emit({
           type: 'connected',
@@ -214,6 +220,8 @@ export class OpenAIRealtimeClient implements RealtimeClient {
   }
 
   public close(): void {
+    this.manualClose = true;
+    this.clearExpiryTimer();
     const ws = this.socket;
     this.connected = false;
     this.socket = null;
@@ -223,6 +231,39 @@ export class OpenAIRealtimeClient implements RealtimeClient {
       } catch {
         // Ignore close errors
       }
+    }
+  }
+
+  public async reconnect(): Promise<void> {
+    this.clearExpiryTimer();
+    const prev = this.socket;
+    this.connected = false;
+    this.socket = null;
+    if (prev) {
+      try {
+        prev.close(1000, 'Proactive session refresh');
+      } catch {
+        // Ignore close errors
+      }
+    }
+    if (!this.manualClose) {
+      await this.connect();
+    }
+  }
+
+  private scheduleSessionRefresh(): void {
+    this.clearExpiryTimer();
+    this.expiryTimer = setTimeout(() => {
+      if (!this.manualClose) {
+        void this.reconnect().catch(() => {});
+      }
+    }, Math.max(1000, OPENAI_MAX_SESSION_MS - SESSION_REFRESH_MARGIN_MS));
+  }
+
+  private clearExpiryTimer(): void {
+    if (this.expiryTimer) {
+      clearTimeout(this.expiryTimer);
+      this.expiryTimer = null;
     }
   }
 
@@ -320,6 +361,7 @@ export class OpenAIRealtimeClient implements RealtimeClient {
         break;
       }
 
+      case 'response.output_audio_transcript.delta':
       case 'response.audio_transcript.delta':
       case 'response.text.delta': {
         if (typeof msg.delta === 'string' && msg.delta.length > 0) {
@@ -333,6 +375,7 @@ export class OpenAIRealtimeClient implements RealtimeClient {
         break;
       }
 
+      case 'response.output_audio_transcript.done':
       case 'response.audio_transcript.done':
       case 'response.text.done': {
         const text =
@@ -364,6 +407,7 @@ export class OpenAIRealtimeClient implements RealtimeClient {
         break;
       }
 
+      case 'response.output_audio.delta':
       case 'response.audio.delta': {
         if (typeof msg.delta === 'string' && msg.delta.length > 0) {
           this.emit({
