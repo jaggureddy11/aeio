@@ -26,6 +26,7 @@ This document records the foundational and ongoing technical and architectural d
 18. [ADR-018: Full End-to-End Integration, Security Hardening & Production Build Readiness](#adr-018-full-end-to-end-integration-security-hardening--production-build-readiness)
 19. [ADR-019: Final 5-Gap Closure (In-Process Capture, Full-Duplex Voice, Win/Linux AX, SQLite Allowlist, Nonces & Benchmarks)](#adr-019-final-5-gap-closure-in-process-capture-full-duplex-voice-winlinux-ax-sqlite-allowlist-nonces--benchmarks)
 20. [ADR-020: M0.5 Batch A Truth Reconciliation & Safety Enforcement](#adr-020-m05-batch-a-truth-reconciliation--safety-enforcement)
+21. [ADR-021: M0.5 Batch B Correctness Fixes & Realtime Adapter Refresh](#adr-021-m05-batch-b-correctness-fixes--realtime-adapter-refresh)
 
 ---
 
@@ -302,4 +303,21 @@ This document records the foundational and ongoing technical and architectural d
   - Mouse override drag/scroll detection and removing the 500ms agent-event blind window (Batch B #11).
   - Updating OpenAI Realtime (`gpt-realtime-2.1` GA) and Gemini Live (`gemini-live-*` / `realtimeInput.audio`+`video` / `setupComplete`) adapters with reconnect handling (Batch B #12).
   - Sending screen frames into the live voice session (M2).
+
+---
+
+### ADR-021: M0.5 Batch B Correctness Fixes & Realtime Adapter Refresh
+
+- **What Actually Works (Verified on Production Call Paths, 1 commit per item):**
+  6. **Per-Display Pixel → Logical Scaling (`1109f36`):** Added `src/lib/safety/displayCoords.ts` (`pixelToLogicalPoint`, `pixelBoxToLogicalBox`, `scaledImageToLogicalPoint`), populated macOS `CGDisplayBounds` geometry on `EphemeralFrame`, and wired `guiVisionTool.ts` so 2× Retina & multi-monitor origins land accurately.
+  7. **Strict `element_index` Parsing (`c086743`):** Added `parseElementIndex()` in `src/lib/ipc.ts` rejecting missing/negative/NaN indices with an error (never defaulting to `0`), wired into both `realtimeLoop.ts` and `realtimeSession.ts`.
+  8. **Live Screen Stream & Compressed Vision Frames (`b3917fa`):** `SkydiveRunner` now starts/stops `globalLiveScreenStream` when using default capture, downscales/compresses frames (max 1280px JPEG 0.72) in `defaultDecideNextStep()`, sends `images`, and maps returned coords back to global logical points.
+  9. **Stale-Frame & AX Target Guard (`5fcfd59`):** `SkydiveRunner` refuses OS dispatch when frames exceed `maxFrameAgeMs` (`3000ms`), and Rust `accessibility/mod.rs` requires matching `description` in `best_fallback`.
+  10. **Real Before/After Verification (`b306030`):** Reuses the post-settle `afterFrame` to verify observable change before marking `'verified'`; otherwise marks `'uncertain'` / `'pending'`.
+  11. **Drag/Scroll Override & Scoped Agent Guard (`0e8925f`):** `session/mod.rs` polls drag (`EVT_LEFT_DRAGGED`/`EVT_RIGHT_DRAGGED`) and scroll (`EVT_SCROLL_WHEEL`) every `50ms`, replacing the `500ms` blind window with `AgentInputGuard` + `25ms` kernel-delivery settle.
+  12. **Realtime Adapter Updates (`ee33643`):** OpenAI Realtime updated to `gpt-realtime-2.1` (dropped `openai-beta.realtime-v1`, accepts GA `response.output_audio*` events, 15m proactive refresh); Gemini Live updated to `models/gemini-live-1` (`realtimeInput.audio`/`video`, `AUDIO`-only default, 10m proactive refresh). Frames are intentionally NOT sent to live voice yet (M2).
+- **Still Open (Next Milestones):**
+  - **M1:** Live end-to-end macOS measurement (capture, encode, upload, model first token, dispatch, settle, verify; 5 fixed tasks × 10 runs).
+  - **M2:** Send screen frames on change into the unified live voice session.
+  - Pixel-level blurring of unfocused visible password inputs inside allowlisted apps.
 
