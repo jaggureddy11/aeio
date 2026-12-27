@@ -689,6 +689,29 @@ export async function matchAndExecuteFastAction(transcript: string): Promise<Voi
 /**
  * Universal Voice Controller & Speech Recognition Engine.
  */
+export const DEFAULT_SPEECH_LANG = 'en-IN';
+
+/**
+ * Normalizes common mishearings of Aeio, app names, and spoken directives
+ * (tuned for Indian English / en-IN recognition).
+ */
+export function normalizeCustomVocabulary(raw: string): string {
+  let text = raw.trim();
+  if (!text) return '';
+  const replacements: Array<[RegExp, string]> = [
+    [/\b(?:a\s*e\s*i\s*o|hey\s+ayo|hey\s+io|a\s+o)\b/gi, 'Aeio'],
+    [/\bsystem\s+setting\b/gi, 'System Settings'],
+    [/\btext\s+edit\b/gi, 'TextEdit'],
+    [/\bvs\s*code\b/gi, 'Visual Studio Code'],
+    [/\bgoogle\s+crow?m\b/gi, 'Google Chrome'],
+    [/\bsafari\s+browser\b/gi, 'Safari'],
+  ];
+  for (const [pattern, replacement] of replacements) {
+    text = text.replace(pattern, replacement);
+  }
+  return text;
+}
+
 export class VoiceEngine {
   private recognition: any = null;
   private isListening: boolean = false;
@@ -716,7 +739,7 @@ export class VoiceEngine {
       this.recognition = new SpeechRecognition();
       this.recognition.continuous = false;
       this.recognition.interimResults = true;
-      this.recognition.lang = 'en-US';
+      this.recognition.lang = DEFAULT_SPEECH_LANG;
 
       this.recognition.onstart = () => {
         this.isListening = true;
@@ -738,7 +761,7 @@ export class VoiceEngine {
           }
         }
 
-        const text = finalTranscript || interimTranscript;
+        const text = normalizeCustomVocabulary(finalTranscript || interimTranscript);
         this.emitTranscript(text, !!finalTranscript);
       };
 

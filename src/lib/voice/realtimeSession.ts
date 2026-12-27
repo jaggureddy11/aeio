@@ -513,6 +513,7 @@ export class RealtimeDuplexSession {
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
+          autoGainControl: true,
         },
       });
 
