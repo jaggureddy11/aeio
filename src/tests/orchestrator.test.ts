@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { classifyUserTask, orchestrateChat } from '../lib/providers/orchestrator';
+import { useSettingsStore } from '../stores/settingsStore';
 import * as ipc from '../lib/ipc';
 
 vi.mock('../lib/ipc', () => ({
@@ -48,6 +49,7 @@ describe('Backend AI Orchestrator', () => {
 
   describe('orchestrateChat', () => {
     it('successfully routes with Gemini API key', async () => {
+      useSettingsStore.setState({ activeProvider: 'gemini' });
       vi.mocked(ipc.getApiKey).mockImplementation(async (target: string) => {
         if (target === 'gemini') return 'test_gemini_key';
         return '';

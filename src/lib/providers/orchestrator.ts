@@ -278,13 +278,15 @@ export async function orchestrateChat(
   ];
 
   const cloudCandidates: ProviderCandidate[] = [];
-  // 1. Bedrock is always production candidate #1
-  cloudCandidates.push({
-    provider: bedrockProvider,
-    apiKey: keys.bedrockKey,
-    model: settings.bedrockModel || 'amazon.nova-lite-v1:0',
-    isLocal: false,
-  });
+  // Only include Bedrock in auto candidates when Bedrock credentials are actually configured.
+  if (keys.bedrockKey) {
+    cloudCandidates.push({
+      provider: bedrockProvider,
+      apiKey: keys.bedrockKey,
+      model: settings.bedrockModel || 'amazon.nova-lite-v1:0',
+      isLocal: false,
+    });
+  }
 
   if (taskType === 'code' || taskType === 'planning') {
     if (keys.claudeKey) {
