@@ -147,7 +147,7 @@ describe('M0.5 Batch A — Item 4: CostGuard.recordSpend called with real usage 
 
   it('records spend on cloud orchestrateChat calls and trips cap on subsequent call', async () => {
     vi.spyOn(ipc, 'getApiKey').mockImplementation(async (target) =>
-      target === 'openai' ? 'sk-test-123' : null
+      target === 'openai' ? 'sk-test-123' : ''
     );
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
       ok: true,
