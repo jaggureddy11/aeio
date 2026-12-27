@@ -195,18 +195,22 @@ pub fn enforce_os_action_gate(
         if normalized.is_empty() {
             return Err(format!("Action '{}' refused: target application is empty.", action_label));
         }
+        // Any installed app (including terminals and password managers) may be OPENED
+        // without an allowlist prompt; reading or typing into them stays hard-blocked.
+        if action_label == "open_app" {
+            return Ok(());
+        }
         if is_hard_blocked(&normalized) {
             return Err(format!(
                 "Action '{}' refused by security policy: '{}' is in the absolute system blocklist.",
                 action_label, normalized
             ));
         }
-        // In non-test runs, also require explicit allowlist membership for app focus/launch
+        // In non-test runs, also require explicit allowlist membership for app focus
         // unless it is an http/https URL (checked separately by caller).
         #[cfg(not(test))]
         if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
             if !config.allowlist.contains(&normalized) {
-                // Also allow if allowlist contains a bundle suffix matching the app name (e.g. com.apple.textedit for "TextEdit")
                 let name_matches = config
                     .allowlist
                     .iter()
@@ -350,6 +354,9 @@ pub fn execute_guarded_action(
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| format!("Failed to initialize native input simulator: {:?}", e))?;
 
+    // Hold AgentInputGuard for the entire injection span so the physical user-override
+    // monitor never self-triggers mid-action (e.g. during move+sleep+click or drags).
+    let _agent_guard = crate::session::AgentInputGuard::enter();
     crate::session::mark_agent_input_event();
 
     match &request.action {
@@ -788,6 +795,23 @@ mod tests {
 
         reset_config_for_tests();
         reset_kill_switch();
+    }
+
+    #[test]
+    fn test_agent_input_guard_marks_active_and_resets_on_drop() {
+        let _guard = SAFETY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::session::is_agent_input_active());
+        {
+            let _active = crate::session::AgentInputGuard::enter();
+            assert!(
+                crate::session::is_agent_input_active(),
+                "AgentInputGuard must keep is_agent_input_active() true throughout injection"
+            );
+        }
+        assert!(
+            !crate::session::is_agent_input_active(),
+            "AgentInputGuard must clear active flag on drop"
+        );
     }
 }
 

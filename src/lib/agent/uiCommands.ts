@@ -5,29 +5,6 @@ import {
   openApp,
   AutomationResult,
 } from '../ipc';
-import { addToAllowlistIpc } from '../safety/allowlist';
-
-function resolveAllowlistIdForAppName(appName: string): string {
-  const lower = appName.trim().toLowerCase();
-  const known: Record<string, string> = {
-    safari: 'com.apple.safari',
-    textedit: 'com.apple.textedit',
-    'text edit': 'com.apple.textedit',
-    chrome: 'com.google.chrome',
-    'google chrome': 'com.google.chrome',
-    notes: 'com.apple.notes',
-    finder: 'com.apple.finder',
-    calculator: 'com.apple.calculator',
-    calendar: 'com.apple.ical',
-    mail: 'com.apple.mail',
-    music: 'com.apple.music',
-    spotify: 'com.spotify.client',
-    slack: 'com.tinyspeck.slackmacgap',
-    firefox: 'org.mozilla.firefox',
-    arc: 'company.thebrowser.browser',
-  };
-  return known[lower] || lower;
-}
 
 export type UiCommandKind = 'key' | 'scroll' | 'type' | 'click' | 'open_app';
 
@@ -253,30 +230,7 @@ export async function executeMatchedUiCommand(cmd: UiCommandMatch): Promise<Auto
 
     case 'open_app': {
       const appName = (cmd.appName || '').trim();
-      try {
-        return await openApp(appName);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          msg.toLowerCase().includes('not in the user allowlist') &&
-          typeof window !== 'undefined' &&
-          typeof window.confirm === 'function'
-        ) {
-          const allowed = window.confirm(`Allow Aeio to control ${appName}?`);
-          if (!allowed) {
-            return {
-              success: false,
-              message: `Denied: Aeio was not allowed to control ${appName}.`,
-              action_type: 'open_app',
-              payload: appName,
-            };
-          }
-          const bundleId = resolveAllowlistIdForAppName(appName);
-          await addToAllowlistIpc(bundleId);
-          return await openApp(appName);
-        }
-        throw err;
-      }
+      return await openApp(appName);
     }
 
     case 'click': {

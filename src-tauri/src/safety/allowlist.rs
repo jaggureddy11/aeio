@@ -235,12 +235,20 @@ pub enum BundleValidationResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
 pub struct ComputerControlConfig {
-    /// Master safety switch. Defaults to false (OFF).
+    /// Computer Control enabled by default (out of the box, no setup toggle required).
     pub enabled: bool,
     /// Set of user-approved application bundle identifiers.
     pub allowlist: Vec<String>,
+}
+
+impl Default for ComputerControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allowlist: Vec::new(),
+        }
+    }
 }
 
 

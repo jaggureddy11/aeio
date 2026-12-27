@@ -1026,12 +1026,39 @@ pub fn simulate_scroll(direction: &str, amount: u32) -> Result<AutomationResult,
     })
 }
 
+/// Resolves common spoken app nicknames to canonical macOS application names.
+pub fn resolve_spoken_app_name(name: &str) -> String {
+    let trimmed = name.trim();
+    match trimmed.to_lowercase().as_str() {
+        "settings" | "system settings" | "system preferences" | "preferences" | "prefs" => {
+            "System Settings".to_string()
+        }
+        "chrome" | "google chrome" => "Google Chrome".to_string(),
+        "vs code" | "vscode" | "visual studio code" | "code" => "Visual Studio Code".to_string(),
+        "text edit" | "textedit" => "TextEdit".to_string(),
+        "iterm" | "iterm2" => "iTerm".to_string(),
+        "files" | "file manager" | "finder" => "Finder".to_string(),
+        "browser" | "safari" => "Safari".to_string(),
+        "mail app" | "mail" => "Mail".to_string(),
+        "calc" | "calculator" => "Calculator".to_string(),
+        "activity" | "activity monitor" => "Activity Monitor".to_string(),
+        "keychain" | "keychain access" => "Keychain Access".to_string(),
+        "one password" | "1 password" | "1password" => "1Password".to_string(),
+        "app store" | "appstore" => "App Store".to_string(),
+        "notes" => "Notes".to_string(),
+        "terminal" => "Terminal".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
 /// Launches a desktop application by name or opens common web services
 pub fn open_app(name: &str) -> Result<AutomationResult, String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("App name cannot be empty".to_string());
     }
+    let resolved_name = resolve_spoken_app_name(clean_name);
+    let clean_name = resolved_name.as_str();
     crate::safety::enforce_os_action_gate("open_app", Some(clean_name))?;
 
     let lower = clean_name.to_lowercase();
@@ -1559,26 +1586,11 @@ pub fn get_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Captures a screen frame and returns an ephemeral base64 payload and display pixel dimensions.
-/// The temporary capture file is deleted immediately after reading so no PNGs leak to disk.
+/// Captures a screen frame through the unified fail-closed masked capture pipeline
+/// (`crate::capture::capture_masked_png_bytes`) and returns an ephemeral base64 payload.
 pub fn capture_screen_data() -> Result<ScreenData, String> {
     use base64::Engine;
-    struct CleanupGuard(std::path::PathBuf);
-    impl Drop for CleanupGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    let temp_dir = std::env::temp_dir().join("aeio_vision");
-    let file_path = temp_dir.join(format!("screen_{}.png", uuid::Uuid::new_v4()));
-    let _cleanup = CleanupGuard(file_path.clone());
-
-    let captured_path = crate::safety::capture_native_screenshot(&file_path)?;
-    let bytes = std::fs::read(&captured_path)
-        .map_err(|e| format!("Failed to read screenshot bytes: {}", e))?;
-
-    let (width, height) = get_png_dimensions(&bytes).unwrap_or((1920, 1080));
+    let (bytes, width, height) = crate::capture::capture_masked_png_bytes()?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
 
     Ok(ScreenData {
