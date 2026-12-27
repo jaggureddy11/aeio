@@ -70,14 +70,18 @@ struct ApprovalEntry {
 }
 
 const APPROVAL_TTL_MS: i64 = 5 * 60 * 1000;
-const AGENT_EVENT_GRACE_MS: i64 = 500;
-const MONITOR_POLL_INTERVAL_MS: u64 = 100;
+/// Short kernel-delivery settle buffer (replaces the old 500ms blind window).
+/// Active programmatic input is tracked explicitly via `AGENT_INPUT_ACTIVE_COUNT`.
+pub const AGENT_EVENT_GRACE_MS: i64 = 25;
+const MONITOR_POLL_INTERVAL_MS: u64 = 50;
 
 static SESSION_STATE: OnceLock<Mutex<SkydiveSessionState>> = OnceLock::new();
 static SESSION_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static APPROVAL_NONCES: OnceLock<Mutex<HashMap<String, ApprovalEntry>>> = OnceLock::new();
 static MONITOR_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_AGENT_INPUT_MS: AtomicI64 = AtomicI64::new(0);
+static AGENT_INPUT_ACTIVE_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 fn state_lock() -> &'static Mutex<SkydiveSessionState> {
     SESSION_STATE.get_or_init(|| Mutex::new(SkydiveSessionState::default()))
@@ -100,6 +104,31 @@ fn emit_session_changed(app: Option<&AppHandle>, state: &SkydiveSessionState) {
     if let Some(handle) = app.or_else(|| SESSION_APP_HANDLE.get()) {
         let _ = handle.emit("skydive-session-changed", state);
     }
+}
+
+/// Marks the start/end of an active programmatic agent input call so the monitor
+/// distinguishes agent events from user events without a 500ms blind window.
+pub struct AgentInputGuard;
+
+impl AgentInputGuard {
+    pub fn enter() -> Self {
+        AGENT_INPUT_ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
+        LAST_AGENT_INPUT_MS.store(now_ms(), Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for AgentInputGuard {
+    fn drop(&mut self) {
+        LAST_AGENT_INPUT_MS.store(now_ms(), Ordering::SeqCst);
+        let _ = AGENT_INPUT_ACTIVE_COUNT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.saturating_sub(1))
+        });
+    }
+}
+
+pub fn is_agent_input_active() -> bool {
+    AGENT_INPUT_ACTIVE_COUNT.load(Ordering::SeqCst) > 0
 }
 
 /// Marks the timestamp of a programmatic input event initiated by Aeio so the
@@ -151,22 +180,30 @@ pub fn consume_action_approval(nonce: &str, action_digest: &str) -> bool {
     false
 }
 
-/// Pure helper deciding whether the physical override monitor should pause the session.
-pub fn evaluate_override_signal(
+/// Extended override signal evaluator including drag and scroll detection.
+pub fn evaluate_override_signal_extended(
     secure_input_enabled: bool,
     mouse_moved: bool,
     mouse_clicked: bool,
+    mouse_dragged: bool,
+    mouse_scrolled: bool,
     key_pressed: bool,
-    within_agent_grace: bool,
+    agent_input_suppressed: bool,
 ) -> Option<&'static str> {
     if secure_input_enabled {
         return Some("Secure password input detected");
     }
-    if within_agent_grace {
+    if agent_input_suppressed {
         return None;
     }
     if mouse_clicked {
         return Some("User took control");
+    }
+    if mouse_dragged {
+        return Some("User dragged mouse");
+    }
+    if mouse_scrolled {
+        return Some("User scrolled");
     }
     if mouse_moved {
         return Some("User moved mouse");
@@ -175,6 +212,25 @@ pub fn evaluate_override_signal(
         return Some("User pressed key");
     }
     None
+}
+
+/// Pure helper deciding whether the physical override monitor should pause the session.
+pub fn evaluate_override_signal(
+    secure_input_enabled: bool,
+    mouse_moved: bool,
+    mouse_clicked: bool,
+    key_pressed: bool,
+    within_agent_grace: bool,
+) -> Option<&'static str> {
+    evaluate_override_signal_extended(
+        secure_input_enabled,
+        mouse_moved,
+        mouse_clicked,
+        false,
+        false,
+        key_pressed,
+        within_agent_grace,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -204,16 +260,22 @@ fn spawn_override_monitor(gen: u64) {
         .name(format!("skydive-override-monitor-{}", gen))
         .spawn(move || {
             #[cfg(target_os = "macos")]
-            let (mut prev_move, mut prev_click, mut prev_key) = unsafe {
+            let (mut prev_move, mut prev_click, mut prev_drag, mut prev_scroll, mut prev_key) = unsafe {
                 const STATE_HID_SYSTEM: i32 = 1;
                 const EVT_LEFT_DOWN: u32 = 1;
                 const EVT_RIGHT_DOWN: u32 = 3;
                 const EVT_MOUSE_MOVED: u32 = 5;
+                const EVT_LEFT_DRAGGED: u32 = 6;
+                const EVT_RIGHT_DRAGGED: u32 = 7;
                 const EVT_KEY_DOWN: u32 = 10;
+                const EVT_SCROLL_WHEEL: u32 = 22;
                 (
                     CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_MOUSE_MOVED),
                     CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_LEFT_DOWN)
                         .min(CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_RIGHT_DOWN)),
+                    CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_LEFT_DRAGGED)
+                        .min(CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_RIGHT_DRAGGED)),
+                    CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_SCROLL_WHEEL),
                     CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_KEY_DOWN),
                 )
             };
@@ -236,45 +298,60 @@ fn spawn_override_monitor(gen: u64) {
 
                 let secure_input = query_secure_input();
                 let current_ms = now_ms();
-                let within_grace = is_within_agent_grace_window(
-                    current_ms,
-                    last_agent_input_ms(),
-                    AGENT_EVENT_GRACE_MS,
-                );
+                let agent_suppressed = is_agent_input_active()
+                    || is_within_agent_grace_window(
+                        current_ms,
+                        last_agent_input_ms(),
+                        AGENT_EVENT_GRACE_MS,
+                    );
 
                 #[cfg(target_os = "macos")]
-                let (mouse_moved, mouse_clicked, key_pressed) = unsafe {
+                let (mouse_moved, mouse_clicked, mouse_dragged, mouse_scrolled, key_pressed) = unsafe {
                     const STATE_HID_SYSTEM: i32 = 1;
                     const EVT_LEFT_DOWN: u32 = 1;
                     const EVT_RIGHT_DOWN: u32 = 3;
                     const EVT_MOUSE_MOVED: u32 = 5;
+                    const EVT_LEFT_DRAGGED: u32 = 6;
+                    const EVT_RIGHT_DRAGGED: u32 = 7;
                     const EVT_KEY_DOWN: u32 = 10;
+                    const EVT_SCROLL_WHEEL: u32 = 22;
                     let curr_move =
                         CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_MOUSE_MOVED);
                     let curr_click = CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_LEFT_DOWN)
                         .min(CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_RIGHT_DOWN));
+                    let curr_drag = CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_LEFT_DRAGGED)
+                        .min(CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_RIGHT_DRAGGED));
+                    let curr_scroll =
+                        CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_SCROLL_WHEEL);
                     let curr_key =
                         CGEventSourceSecondsSinceLastEventType(STATE_HID_SYSTEM, EVT_KEY_DOWN);
 
                     let moved = curr_move < prev_move;
                     let clicked = curr_click < prev_click;
+                    let dragged = curr_drag < prev_drag;
+                    let scrolled = curr_scroll < prev_scroll;
                     let keyed = curr_key < prev_key;
 
                     prev_move = curr_move;
                     prev_click = curr_click;
+                    prev_drag = curr_drag;
+                    prev_scroll = curr_scroll;
                     prev_key = curr_key;
-                    (moved, clicked, keyed)
+                    (moved, clicked, dragged, scrolled, keyed)
                 };
 
                 #[cfg(not(target_os = "macos"))]
-                let (mouse_moved, mouse_clicked, key_pressed) = (false, false, false);
+                let (mouse_moved, mouse_clicked, mouse_dragged, mouse_scrolled, key_pressed) =
+                    (false, false, false, false, false);
 
-                if let Some(reason) = evaluate_override_signal(
+                if let Some(reason) = evaluate_override_signal_extended(
                     secure_input,
                     mouse_moved,
                     mouse_clicked,
+                    mouse_dragged,
+                    mouse_scrolled,
                     key_pressed,
-                    within_grace,
+                    agent_suppressed,
                 ) {
                     let mut state = state_lock().lock().unwrap_or_else(|e| e.into_inner());
                     if MONITOR_GEN.load(Ordering::SeqCst) != gen || state.mode != SessionMode::Running {
@@ -609,5 +686,27 @@ mod tests {
         assert!(is_within_agent_grace_window(1200, 1000, 500));
         assert!(!is_within_agent_grace_window(1600, 1000, 500));
         assert!(!is_within_agent_grace_window(1000, 0, 500));
+
+        // No 500ms blind window: 50ms after agent action is NOT suppressed
+        assert!(AGENT_EVENT_GRACE_MS <= 25);
+        assert!(!is_within_agent_grace_window(1050, 1000, AGENT_EVENT_GRACE_MS));
+
+        // Drag and scroll trigger immediate pause
+        assert_eq!(
+            evaluate_override_signal_extended(false, false, false, true, false, false, false),
+            Some("User dragged mouse")
+        );
+        assert_eq!(
+            evaluate_override_signal_extended(false, false, false, false, true, false, false),
+            Some("User scrolled")
+        );
+
+        // Scoped AgentInputGuard toggles active state cleanly
+        assert!(!is_agent_input_active());
+        {
+            let _guard = AgentInputGuard::enter();
+            assert!(is_agent_input_active());
+        }
+        assert!(!is_agent_input_active());
     }
 }
