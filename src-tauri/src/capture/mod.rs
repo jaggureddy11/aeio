@@ -379,9 +379,72 @@ mod macos {
     }
 }
 
+/// Fail-closed privacy gate checked BEFORE any frame is returned, sent, or saved.
+/// Drops the frame if:
+/// - the active application bundle ID cannot be determined (indeterminate → fail closed)
+/// - secure password input is active (`IsSecureEventInputEnabled()`)
+/// - the active application is hard-blocked (password managers, Keychain, terminals, Settings)
+pub fn evaluate_frame_privacy_gate(
+    active_bundle_id: Option<&str>,
+    secure_input_active: bool,
+) -> Result<(), String> {
+    if secure_input_active {
+        return Err("Frame dropped: secure password input is active.".to_string());
+    }
+    let bundle = active_bundle_id
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Frame dropped (fail closed): active application bundle ID cannot be determined."
+                .to_string()
+        })?;
+    if crate::safety::is_hard_blocked(&bundle) {
+        return Err(format!(
+            "Frame dropped: sensitive or hard-blocked application '{}' is active.",
+            bundle
+        ));
+    }
+    Ok(())
+}
+
+/// Checks whether secure password entry is currently active on the host OS.
+pub fn is_secure_input_active() -> bool {
+    if crate::session::get_session_state().secure_input_detected {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "Carbon", kind = "framework")]
+        extern "C" {
+            fn IsSecureEventInputEnabled() -> u8;
+        }
+        unsafe {
+            return IsSecureEventInputEnabled() != 0;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Resolves live redaction status and drops the frame if a sensitive app, password
+/// input, or indeterminate window is active.
+fn check_live_frame_privacy_gate() -> Result<(), String> {
+    let secure_input = is_secure_input_active();
+    if secure_input {
+        return Err("Frame dropped: secure password input is active.".to_string());
+    }
+    let bundle = crate::tools::os_automation::get_active_window_context()
+        .ok()
+        .and_then(|ctx| ctx.bundle_id);
+    evaluate_frame_privacy_gate(bundle.as_deref(), secure_input)
+}
+
 /// Captures a single ephemeral PNG frame into memory, preferring in-process CoreGraphics on macOS
 /// and falling back to the CLI capture utility (with guaranteed temp-file cleanup) if needed.
 fn capture_ephemeral_bytes() -> Result<(Vec<u8>, u32, u32), String> {
+    check_live_frame_privacy_gate()?;
     let start = Instant::now();
 
     #[cfg(target_os = "macos")]
@@ -641,6 +704,30 @@ mod tests {
         assert_eq!(started.diff_threshold, 1.0);
         let stopped = stop_screen_stream();
         assert!(!stopped.running);
+    }
+
+    #[test]
+    fn test_frame_privacy_gate_fails_closed() {
+        assert!(
+            evaluate_frame_privacy_gate(None, false).is_err(),
+            "Indeterminate bundle ID must drop frame"
+        );
+        assert!(
+            evaluate_frame_privacy_gate(Some(""), false).is_err(),
+            "Empty bundle ID must drop frame"
+        );
+        assert!(
+            evaluate_frame_privacy_gate(Some("com.apple.textedit"), true).is_err(),
+            "Secure password input must drop frame"
+        );
+        assert!(
+            evaluate_frame_privacy_gate(Some("com.apple.keychainaccess"), false).is_err(),
+            "Password manager / hard-blocked app must drop frame"
+        );
+        assert!(
+            evaluate_frame_privacy_gate(Some("com.apple.textedit"), false).is_ok(),
+            "Allowlisted non-sensitive app with no secure input may be captured"
+        );
     }
 
     #[test]

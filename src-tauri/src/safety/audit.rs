@@ -211,8 +211,12 @@ pub fn prune_audit_receipts(base_audit_dir: &Path, max_keep: usize) -> Result<us
     Ok(removed)
 }
 
+/// Default maximum number of audit receipts (and their screenshot pairs) retained on disk.
+pub const DEFAULT_AUDIT_RETENTION_KEEP: usize = 50;
+
 /// Executes a guarded action with pre/post-action screenshot capture,
-/// SHA-256 verification, and immutable receipt generation.
+/// SHA-256 verification, fail-closed redaction check, automatic retention pruning,
+/// and immutable receipt generation.
 pub fn execute_action_with_visual_audit(
     app: Option<&AppHandle>,
     request: &SimulatedActionRequest,
@@ -225,14 +229,25 @@ pub fn execute_action_with_visual_audit(
     let screenshots_dir = base_audit_dir.join("screenshots");
     fs::create_dir_all(&screenshots_dir).map_err(|e| format!("Failed to create screenshots dir: {}", e))?;
 
+    let bundle = request.intent.target_app_bundle_id.trim().to_lowercase();
+    let frame_allowed = crate::capture::evaluate_frame_privacy_gate(
+        if bundle.is_empty() { None } else { Some(&bundle) },
+        crate::capture::is_secure_input_active(),
+    )
+    .is_ok();
+
     let pre_path = screenshots_dir.join(format!("{}_before.png", audit_id));
     let post_path = screenshots_dir.join(format!("{}_after.png", audit_id));
 
-    // 1. Pre-execution silent capture
-    let _ = super::screenshot::capture_native_screenshot(&pre_path);
-    let pre_sha256 = calculate_file_sha256(&pre_path).unwrap_or_else(|_| "hash_unavailable".to_string());
+    // 1. Pre-execution silent capture (dropped/skipped if sensitive, secure input, or indeterminate)
+    let (pre_path_str, pre_sha256) = if frame_allowed {
+        let _ = super::screenshot::capture_native_screenshot(&pre_path);
+        let hash = calculate_file_sha256(&pre_path).unwrap_or_else(|_| "hash_unavailable".to_string());
+        (pre_path.to_string_lossy().to_string(), hash)
+    } else {
+        (String::new(), "redacted_dropped".to_string())
+    };
 
-    let bundle = request.intent.target_app_bundle_id.trim().to_lowercase();
     let config = get_config();
     let risk = classify_action_risk(&request.intent);
 
@@ -261,13 +276,16 @@ pub fn execute_action_with_visual_audit(
     let execution_result = execute_guarded_action(app, request);
     let duration_ms = start_time.elapsed().as_millis() as u64;
 
-    // 3. Skip settling delay and post-screenshot when policy denied execution
-    let post_sha256 = if execution_result.is_ok() {
+    // 3. Skip settling delay and post-screenshot when policy denied execution or frame is redacted
+    let (post_path_str, post_sha256) = if !frame_allowed {
+        (String::new(), "redacted_dropped".to_string())
+    } else if execution_result.is_ok() {
         std::thread::sleep(Duration::from_millis(300));
         let _ = super::screenshot::capture_native_screenshot(&post_path);
-        calculate_file_sha256(&post_path).unwrap_or_else(|_| "hash_unavailable".to_string())
+        let hash = calculate_file_sha256(&post_path).unwrap_or_else(|_| "hash_unavailable".to_string());
+        (post_path.to_string_lossy().to_string(), hash)
     } else {
-        "skipped_policy_denied".to_string()
+        (String::new(), "skipped_policy_denied".to_string())
     };
 
     let (status, kill_switched) = match &execution_result {
@@ -295,15 +313,16 @@ pub fn execute_action_with_visual_audit(
             kill_switch_triggered: kill_switched,
         },
         artifacts: AuditArtifacts {
-            pre_screenshot_path: pre_path.to_string_lossy().to_string(),
-            post_screenshot_path: post_path.to_string_lossy().to_string(),
+            pre_screenshot_path: pre_path_str,
+            post_screenshot_path: post_path_str,
             pre_screenshot_sha256: pre_sha256,
             post_screenshot_sha256: post_sha256,
         },
     };
 
-    // 4. Save immutable receipt
+    // 4. Save immutable receipt and enforce bounded disk retention
     record_audit_receipt(&base_audit_dir, &receipt)?;
+    let _ = prune_audit_receipts(&base_audit_dir, DEFAULT_AUDIT_RETENTION_KEEP);
 
     // If execution was refused by policy, also propagate the Err for callers
     execution_result?;
@@ -390,6 +409,43 @@ mod tests {
         assert_eq!(list[0].audit_id, "gui-act-test01");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_audit_drops_screenshot_for_sensitive_hard_blocked_app() {
+        let _guard = SAFETY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_kill_switch();
+        reset_config_for_tests();
+        set_master_toggle(true);
+
+        let req = SimulatedActionRequest {
+            intent: ActionIntent {
+                natural_language_intent: "Click keychain entry".to_string(),
+                target_app_bundle_id: "com.apple.keychainaccess".to_string(),
+                target_element_description: "password row".to_string(),
+                intended_state_change: IntendedStateChange::Navigate,
+            },
+            action: ComputerAction::Move { x: 100, y: 100 },
+            step_number: 1,
+            total_steps: 1,
+            operator_approved: false,
+            approval_nonce: None,
+        };
+
+        let result = execute_action_with_visual_audit(None, &req, "sess-redact", None, None);
+        assert!(result.is_err(), "Hard-blocked sensitive app must be refused");
+        let list = list_audit_receipts(&get_audit_dir(None), Some(20)).unwrap();
+        let latest = list
+            .iter()
+            .find(|r| r.session_id == "sess-redact")
+            .expect("Refusal receipt should be recorded");
+        assert_eq!(
+            latest.artifacts.pre_screenshot_sha256,
+            "redacted_dropped",
+            "Sensitive app must NOT write unredacted pre-screenshot pixels"
+        );
+        assert!(latest.artifacts.pre_screenshot_path.is_empty());
+        reset_config_for_tests();
     }
 
     #[test]

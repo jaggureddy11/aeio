@@ -201,6 +201,7 @@ pub fn run() {
             let _tray = tray_builder.build(app)?;
 
             if let Some(window) = app.get_webview_window("main") {
+                crate::safety::exclude_window_from_capture(&window);
                 let _ = window.center();
                 let _ = window.show();
                 let _ = window.set_focus();
