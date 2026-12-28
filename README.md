@@ -14,9 +14,11 @@
 
 <br />
 
-<a href="./aeio-launch-video.mp4">
-  <img src="./docs/aeio-launch-poster.jpg" alt="Watch the Aeio launch video (0:48)" width="100%" />
-</a>
+
+
+https://github.com/user-attachments/assets/898805d5-5621-4e97-bfb8-75ce60758bd1
+
+
 
 </div>
 
