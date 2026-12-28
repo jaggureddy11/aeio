@@ -1,0 +1,405 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@theme inline {
+  --color-background: var(--canvas);
+  --color-foreground: var(--ink);
+  --color-surface: var(--surface);
+  --color-stone: var(--stone);
+  --color-muted: var(--ink-3);
+  --color-secondary: var(--ink-2);
+  --color-border: var(--hairline);
+  --color-accent: var(--emerald);
+  --font-serif: "Newsreader", "Iowan Old Style", "Lyon Text", Georgia, serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
+  --font-mono: "Geist Mono", "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+:root {
+  /* Single archival warm-stone palette — no mixed cool/warm grays */
+  --canvas: #FFFFFF;
+  --stone: #F6F4EF;
+  --stone-deep: #EFECE5;
+  --surface: #FFFFFF;
+
+  --ink: #181715;
+  --ink-2: #5E5A52;
+  --ink-3: #8A857C;
+
+  --hairline: #E6E2DA;
+  --hairline-soft: #ECE9E2;
+  --hairline-strong: #D2CEC4;
+
+  /* Single restrained botanical emerald accent */
+  --emerald: #0E934E;
+  --emerald-ink: #0A703B;
+  --emerald-dot: #10A357;
+  --emerald-wash: #EEF4F0;
+
+  /* Consistent overhead warm lighting */
+  --shadow-stage: 0 34px 72px -30px rgba(24, 23, 21, 0.18), 0 10px 24px -14px rgba(24, 23, 21, 0.08);
+  --shadow-window: 0 22px 52px -22px rgba(24, 23, 21, 0.14), 0 4px 14px -6px rgba(24, 23, 21, 0.05);
+  --shadow-card: 0 12px 32px -20px rgba(24, 23, 21, 0.1), 0 2px 8px -4px rgba(24, 23, 21, 0.04);
+  --shadow-subtle: 0 2px 10px -6px rgba(24, 23, 21, 0.12);
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+body {
+  margin: 0;
+  background-color: var(--canvas);
+  color: var(--ink);
+  overflow-x: clip;
+}
+
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 100;
+  background: var(--ink);
+  color: #FFFFFF;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  text-decoration: none;
+  transition: top 160ms ease;
+}
+.skip-link:focus { top: 12px; }
+
+/* Whisper-subtle archival paper texture (breaks digital flatness without noise) */
+.paper-grain {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  opacity: 0.018;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
+/* Unified layout container across every section */
+.site-container {
+  position: relative;
+  margin-left: auto;
+  margin-right: auto;
+  width: 100%;
+  max-width: 1120px;
+}
+
+/* Classic luminous daylight wash for hero (zero graph-paper clutter) */
+.hero-ambient {
+  background:
+    radial-gradient(ellipse 68% 58% at 50% 0%, rgba(246, 244, 239, 0.9) 0%, rgba(255, 255, 255, 0) 74%),
+    radial-gradient(ellipse 46% 38% at 50% 56%, rgba(14, 147, 78, 0.028) 0%, rgba(255, 255, 255, 0) 70%);
+}
+
+/* Dark anodized MacBook Pro wallpaper desktop stage behind the Dock */
+.macos-stage {
+  background-color: #09090B;
+  background-image:
+    radial-gradient(ellipse 90% 60% at 50% 0%, rgba(255, 255, 255, 0.05) 0%, transparent 55%),
+    url('/macos-wallpaper.webp');
+  background-size: cover;
+  background-position: center;
+  box-shadow:
+    0 38px 80px -30px rgba(24, 23, 21, 0.34),
+    0 12px 28px -12px rgba(24, 23, 21, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.macos-menubar {
+  background: rgba(16, 16, 18, 0.42);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  backdrop-filter: blur(22px) saturate(165%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.macos-dock-glass {
+  background: rgba(28, 28, 31, 0.48);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    0 20px 44px -14px rgba(0, 0, 0, 0.52),
+    0 4px 12px -4px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+}
+
+/* Classic gallery mat behind sticky story windows */
+.story-mat {
+  background:
+    radial-gradient(ellipse 75% 70% at 50% 0%, rgba(255, 255, 255, 0.78) 0%, transparent 66%),
+    var(--stone);
+  border: 1px solid rgba(24, 23, 21, 0.055);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+/* Realistic anodized Silver MacBook chassis around launch film */
+.mb-shell {
+  border-radius: 20px 20px 8px 8px;
+  padding: 9px 9px 10px 9px;
+  background: linear-gradient(180deg, #F3F2EE 0%, #E2DFD7 62%, #D6D2C9 100%);
+  border: 1px solid #CCC7BC;
+  box-shadow: 0 26px 58px -28px rgba(24, 23, 21, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+@media (min-width: 640px) {
+  .mb-shell {
+    border-radius: 22px 22px 10px 10px;
+    padding: 11px 11px 12px 11px;
+  }
+}
+
+.mb-chin {
+  height: 11px;
+  margin: 0 2px;
+  border-radius: 2px 2px 12px 12px;
+  background: linear-gradient(180deg, #E8E5DD 0%, #CECAC0 100%);
+  border: 1px solid #C2BDB2;
+  box-shadow: 0 22px 44px -20px rgba(24, 23, 21, 0.24);
+  position: relative;
+}
+@media (min-width: 640px) {
+  .mb-chin {
+    height: 13px;
+    margin: 0 -22px;
+  }
+}
+.mb-chin::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  transform: translateX(-50%);
+  width: 108px;
+  height: 4px;
+  border-radius: 0 0 5px 5px;
+  background: #BDB8AC;
+}
+
+@keyframes voicePulse {
+  0%, 100% { transform: scaleY(0.32); opacity: 0.6; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+
+@keyframes gentleFadeUp {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.reveal-block {
+  opacity: 0;
+  transform: translateY(16px);
+  transition:
+    opacity 720ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 720ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.reveal-block.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Unified classic bento surface — zero loud tint jumps */
+.gallery-tile {
+  background-color: var(--stone);
+  border: 1px solid rgba(24, 23, 21, 0.048);
+  transition:
+    transform 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 720ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.gallery-tile:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 20px 44px -28px rgba(24, 23, 21, 0.14);
+}
+
+/* Classic tactile primary button */
+.btn-primary {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(180deg, #272522 0%, #171614 100%);
+  color: #FFFFFF;
+  border: 1px solid #171614;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.12) inset, 0 8px 20px -12px rgba(24, 23, 21, 0.42);
+  transition: transform 140ms ease, filter 160ms ease, box-shadow 180ms ease;
+}
+.btn-primary:hover {
+  filter: brightness(1.07);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.16) inset, 0 12px 24px -12px rgba(24, 23, 21, 0.5);
+}
+.btn-primary:active {
+  transform: scale(0.982);
+}
+
+/* Quiet classic secondary button */
+.btn-secondary {
+  background: #FFFFFF;
+  color: var(--ink);
+  border: 1px solid var(--hairline-strong);
+  transition: background-color 160ms ease, border-color 160ms ease, transform 140ms ease;
+}
+.btn-secondary:hover {
+  background: var(--stone);
+  border-color: #C2BDB2;
+}
+.btn-secondary:active {
+  transform: scale(0.982);
+}
+
+/* Consistent small editorial eyebrow */
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+/* Physical anodized light keycap */
+.kbd-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 9px 14px;
+  min-width: 54px;
+  border-radius: 7px;
+  border: 1px solid var(--hairline-strong);
+  background: linear-gradient(180deg, #FFFFFF 0%, #F3F0EA 100%);
+  color: var(--ink);
+  box-shadow: 0 2px 0 #D8D4CA, 0 6px 14px -6px rgba(24, 23, 21, 0.14);
+  transition: transform 90ms ease, box-shadow 90ms ease;
+}
+.kbd-key.pressed,
+.kbd-key:active {
+  transform: translateY(2px);
+  box-shadow: 0 0 0 #D8D4CA, 0 1px 3px rgba(24, 23, 21, 0.08);
+}
+
+.kbd-key-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid #DCD8CE;
+  background: var(--stone);
+  color: var(--ink-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .reveal-block { opacity: 1; transform: none; transition: none; }
+}
+
+h1, h2, h3 { text-wrap: balance; }
+p { text-wrap: pretty; }
+.tabular-nums { font-variant-numeric: tabular-nums; }
+::selection { background: rgba(14, 147, 78, 0.13); color: var(--ink); }
+
+a:focus-visible,
+button:focus-visible {
+  outline: 2px solid rgba(14, 147, 78, 0.45);
+  outline-offset: 2px;
+}
+
+/* Authentic Apple-inspired optical Liquid Glass surface */
+/* NOTE: -webkit-backdrop-filter MUST precede backdrop-filter so LightningCSS keeps both */
+.liquid-glass {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(249, 247, 243, 0.56) 100%
+  );
+  -webkit-backdrop-filter: blur(22px) saturate(185%) brightness(1.03);
+  backdrop-filter: blur(22px) saturate(185%) brightness(1.03);
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(24, 23, 21, 0.055),
+    0 0 0 0.5px rgba(24, 23, 21, 0.08),
+    0 18px 40px -20px rgba(24, 23, 21, 0.16),
+    0 4px 12px -4px rgba(24, 23, 21, 0.06);
+}
+
+.liquid-glass-strong {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.74) 0%,
+    rgba(248, 246, 241, 0.62) 100%
+  );
+  -webkit-backdrop-filter: blur(28px) saturate(195%) brightness(1.05);
+  backdrop-filter: blur(28px) saturate(195%) brightness(1.05);
+  border: 1px solid rgba(255, 255, 255, 0.84);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    inset 0 -1px 0 rgba(24, 23, 21, 0.06),
+    0 0 0 0.5px rgba(24, 23, 21, 0.09),
+    0 22px 48px -20px rgba(24, 23, 21, 0.2),
+    0 6px 16px -6px rgba(24, 23, 21, 0.08);
+}
+
+.liquid-glass-sheet {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.82) 0%,
+    rgba(250, 248, 244, 0.74) 100%
+  );
+  -webkit-backdrop-filter: blur(32px) saturate(190%) brightness(1.04);
+  backdrop-filter: blur(32px) saturate(190%) brightness(1.04);
+  border: 1px solid rgba(255, 255, 255, 0.86);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.99),
+    0 0 0 0.5px rgba(24, 23, 21, 0.09),
+    0 28px 60px -20px rgba(24, 23, 21, 0.24),
+    0 6px 16px -6px rgba(24, 23, 21, 0.08);
+}
+
+/* Gliding inner crystal pill for active nav tab */
+.liquid-pill-indicator {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(244, 242, 237, 0.86) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 0 0 0.5px rgba(24, 23, 21, 0.075),
+    0 3px 10px -4px rgba(24, 23, 21, 0.14);
+}
+
+/* Tactile specular glass button matching capsule curve */
+.liquid-cta {
+  background: linear-gradient(180deg, rgba(38, 36, 33, 0.96) 0%, rgba(20, 19, 17, 0.98) 100%);
+  color: #FFFFFF;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 8px 20px -10px rgba(24, 23, 21, 0.5);
+  transition: transform 140ms ease, filter 160ms ease, box-shadow 180ms ease;
+}
+.liquid-cta:hover {
+  filter: brightness(1.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 12px 24px -10px rgba(24, 23, 21, 0.58);
+}
+.liquid-cta:active {
+  transform: scale(0.975);
+}

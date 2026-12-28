@@ -38,3 +38,6 @@ voicebox/
 
 # Compiled helper binaries
 scripts/cursor_ctrl
+
+# TypeScript incremental build caches
+*.tsbuildinfo
