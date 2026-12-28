@@ -19,6 +19,7 @@
 </p>
 
 <p>
+  <a href="https://aeio-ai.cloud.run">Website</a> ·
   <a href="https://github.com/jaggureddy11/aeio/releases/tag/v0.1.0">Release notes</a> ·
   <a href="https://github.com/jaggureddy11/aeio/releases/download/v0.1.0/SHA256SUMS.txt">SHA-256</a>
 </p>
